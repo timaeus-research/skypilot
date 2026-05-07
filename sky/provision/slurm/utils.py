@@ -1352,13 +1352,14 @@ def _get_slurm_node_info_list(
             slurm_nodes_info[node_name]['partitions'].append(partition)
             continue
 
-        # Extract GPU info from GRES
+        # Extract GPU info from GRES.
+        # node_gpu_type is None for nodes with untyped GRES (e.g. 'gpu:4').
+        # The catalog and downstream consumers must handle None — untyped
+        # clusters are routed via gpu_partition_map config rather than
+        # advertising a synthetic accelerator type.
         node_gpu_type, total_gpus = get_gpu_type_and_count(gres_str)
-        if total_gpus > 0:
-            if node_gpu_type is not None:
-                node_gpu_type = canonicalize_raw_gpu_name(node_gpu_type)
-            else:
-                node_gpu_type = 'GPU'
+        if total_gpus > 0 and node_gpu_type is not None:
+            node_gpu_type = canonicalize_raw_gpu_name(node_gpu_type)
 
         # Get allocated GPUs
         allocated_gpus = 0

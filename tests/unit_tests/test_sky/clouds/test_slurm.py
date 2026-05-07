@@ -1541,7 +1541,7 @@ class TestSbatchOmitCpuMemWhenUnspecified:
                 # cpus and memory are None = user didn't specify them
                 'cpus': None,
                 'memory': None,
-                'accelerator_type': 'GPU',
+                'accelerator_type': 'H100',
                 'accelerator_count': 1,
             },
             count=1,
@@ -1557,8 +1557,8 @@ class TestSbatchOmitCpuMemWhenUnspecified:
         assert '#SBATCH --mem=' not in script, (
             'sbatch script should not contain --mem when user '
             'did not specify memory (let scheduler auto-allocate per GPU)')
-        # GPU directive should still be present
-        assert '--gres=gpu:1' in script
+        # GPU directive should still be present (typed GRES).
+        assert '--gres=gpu:H100:1' in script
 
     @patch('sky.provision.slurm.instance._wait_for_job_nodes')
     @patch('sky.provision.slurm.instance.slurm_utils.get_proctrack_type')
@@ -1593,7 +1593,7 @@ class TestSbatchOmitCpuMemWhenUnspecified:
             node_config={
                 'cpus': 16,
                 'memory': 64,
-                'accelerator_type': 'GPU',
+                'accelerator_type': 'H100',
                 'accelerator_count': 2,
             },
             count=1,
@@ -1606,10 +1606,11 @@ class TestSbatchOmitCpuMemWhenUnspecified:
         assert '#SBATCH --cpus-per-task=16' in script, (
             'sbatch script should contain --cpus-per-task when user '
             'explicitly specified CPUs')
-        assert '#SBATCH --mem=64G' in script, (
+        # mem_directive emits MB precision: 64GB == 65536M.
+        assert '#SBATCH --mem=65536M' in script, (
             'sbatch script should contain --mem when user '
             'explicitly specified memory')
-        assert '--gres=gpu:2' in script
+        assert '--gres=gpu:H100:2' in script
 
     @patch('sky.provision.slurm.instance._wait_for_job_nodes')
     @patch('sky.provision.slurm.instance.slurm_utils.get_proctrack_type')
@@ -1652,7 +1653,8 @@ class TestSbatchOmitCpuMemWhenUnspecified:
 
         script = self._run_and_capture_script('test-cpu-only', config)
         assert '#SBATCH --cpus-per-task=8' in script
-        assert '#SBATCH --mem=32G' in script
+        # mem_directive emits MB precision: 32GB == 32768M.
+        assert '#SBATCH --mem=32768M' in script
 
 
 class TestDeployVarsCpuMemPassthrough:
