@@ -11,7 +11,7 @@ repos:
     -   id: check-added-large-files
 
 -   repo: https://github.com/psf/black
-    rev: 22.10.0  # Match the version from requirements
+    rev: 24.10.0  # Match the version from requirements
     hooks:
     -   id: black
         name: black (IBM specific)
@@ -62,7 +62,7 @@ repos:
     hooks:
     -   id: yapf
         name: yapf
-        exclude: (sky/skylet/providers/ibm/.*|sky/schemas/generated/.*)  # Matches exclusions from the script
+        exclude: (sky/skylet/providers/ibm/.*|sky/schemas/generated/.*|tests/unit_tests/test_sky/backends/testdata/.*)  # Matches exclusions from the script
         args: ['--recursive', '--parallel', '--in-place']  # Only necessary flags
         additional_dependencies: [toml==0.10.2] # Match the version from requirements
 

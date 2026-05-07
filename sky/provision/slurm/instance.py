@@ -683,15 +683,15 @@ def _create_virtual_instance(
 
     # Build the sbatch script
     gpu_directive = ''
-    if (accelerator_type is not None and accelerator_type.upper() != 'NONE' and
-            accelerator_count > 0):
-        if accelerator_type == 'GPU':
-            # 'GPU' is the synthetic name for untyped GRES (e.g.
-            # 'gpu:4'). Use gpu:<count> without a type qualifier.
-            gpu_directive = f'#SBATCH --gres=gpu:{accelerator_count}'
-        else:
+    if accelerator_count > 0:
+        if (accelerator_type is not None and
+                accelerator_type.upper() != 'NONE'):
+            # Typed GRES: #SBATCH --gres=gpu:<type>:<count>
             gpu_directive = (f'#SBATCH --gres=gpu:{accelerator_type}:'
                              f'{accelerator_count}')
+        else:
+            # GRES without GPU type: #SBATCH --gres=gpu:<count>
+            gpu_directive = f'#SBATCH --gres=gpu:{accelerator_count}'
 
     # Build container initialization block if container image specified
     container_block = ''
@@ -946,6 +946,14 @@ echo "[container-init] Packages installed in $((SECONDS - INIT_START))s"
     # By default stdout and stderr will be written to $HOME/slurm-%j.out
     # (because we invoke sbatch from $HOME). Redirect elsewhere to not pollute
     # the home directory.
+    mem_directive = ''
+    if (resources.get('memory') is not None and float(resources['memory']) > 0):
+        # Memory is in MB to support fractional GB values (e.g. 0.5GB ->
+        # 512M), since Slurm's --mem requires integer values per unit.
+        # Slurm's M suffix means MiB (1G = 1024M), matching SkyPilot's
+        # GB convention.
+        mem_in_mb = int(float(resources['memory']) * 1024)
+        mem_directive = f'#SBATCH --mem={mem_in_mb}M\n'
     # pylint: disable=line-too-long
     # fmt: off
     provision_script = f"""\
@@ -959,8 +967,7 @@ echo "[container-init] Packages installed in $((SECONDS - INIT_START))s"
 # Let the job be terminated rather than requeued implicitly.
 #SBATCH --no-requeue
 {f'#SBATCH --cpus-per-task={int(resources["cpus"])}' + chr(10) if resources.get("cpus") is not None else ''}\
-{f'#SBATCH --mem={int(resources["memory"])}G' + chr(10) if resources.get("memory") is not None else ''}\
-{gpu_directive}{custom_sbatch_directives}
+{mem_directive}{gpu_directive}{custom_sbatch_directives}
 
 # Cleanup function to remove cluster dirs on job termination.
 cleanup() {{
