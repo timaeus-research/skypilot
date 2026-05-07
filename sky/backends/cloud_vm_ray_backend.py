@@ -58,8 +58,6 @@ from sky.provision.slurm import utils as slurm_utils
 from sky.serve import constants as serve_constants
 from sky.server import common as server_common
 from sky.server.requests import requests as requests_lib
-from sky.server.slurm_task_queue import get_task_queue
-from sky.server.slurm_task_queue import TaskType
 from sky.skylet import autostop_lib
 from sky.skylet import constants
 from sky.skylet import job_lib
@@ -87,7 +85,6 @@ from sky.utils import timeline
 from sky.utils import ux_utils
 from sky.utils import volume as volume_lib
 from sky.utils import yaml_utils
-from sky.utils.db import kv_cache
 from sky.utils.plugin_extensions import ExternalFailureSource
 
 if typing.TYPE_CHECKING:
@@ -3947,41 +3944,6 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                             list(resource.accelerators.values())[0])
         return 0
 
-    def _wait_for_poll_worker(self,
-                              handle: 'CloudVmRayResourceHandle',
-                              timeout: float = 120.0) -> None:
-        """Block until the poll worker sends its first heartbeat."""
-        cluster_name = handle.cluster_name_on_cloud
-        cache_key = f'poll_heartbeat:{cluster_name}'
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            entry = kv_cache.get_cache_entry(cache_key)
-            if entry is not None:
-                return
-            time.sleep(2)
-        # Try to fetch poll worker log from the remote node for diagnostics.
-        # The log lives on shared NFS at
-        # ~/.sky_clusters/{cluster_name}/.sky/poll_worker.log
-        poll_log_tail = ''
-        try:
-            runners = handle.get_command_runners()
-            if runners:
-                log_path = (f'~/.sky_clusters/{cluster_name}'
-                            '/.sky/poll_worker.log')
-                rc, stdout, _ = runners[0].run(
-                    f'cat {log_path} 2>/dev/null || '
-                    f'echo "(no poll worker log at {log_path})"',
-                    stream_logs=False)
-                if rc == 0 and stdout.strip():
-                    poll_log_tail = (
-                        '\n--- poll worker log ---\n' +
-                        '\n'.join(stdout.strip().splitlines()[-30:]))
-        except Exception:  # pylint: disable=broad-except
-            pass
-        raise RuntimeError(
-            f'Poll worker for {cluster_name} did not come online '
-            f'within {timeout}s{poll_log_tail}')
-
     def _setup(self, handle: CloudVmRayResourceHandle, task: task_lib.Task,
                detach_setup: bool) -> None:
 
@@ -3994,13 +3956,6 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
         if task.setup is None:
             return
         setup = task.setup
-
-        # For podman-hpc, deliver setup via poll-based task queue instead
-        # of SSH. The poll worker running in the container picks up the
-        # task, executes it, and reports back.
-        if handle.is_slurm_podman_hpc():
-            self._setup_via_poll(handle, task, setup, detach_setup)
-            return
 
         # Sync the setup script up and run it.
         internal_ips = handle.internal_ips()
@@ -4145,138 +4100,6 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
         logger.info(
             ux_utils.finishing_message('Setup completed.', setup_log_path))
 
-    def _setup_via_poll(self, handle: CloudVmRayResourceHandle,
-                        task: task_lib.Task, setup: str,
-                        detach_setup: bool) -> None:
-        """Run setup via poll-based task queue (podman-hpc path)."""
-        start = time.time()
-        cluster_name = handle.cluster_name_on_cloud
-        queue = get_task_queue()
-
-        logger.info('Waiting for poll worker to come online...')
-        self._wait_for_poll_worker(handle)
-
-        internal_ips = handle.internal_ips()
-        setup_envs = task_lib.get_plaintext_envs_and_secrets(
-            task.envs_and_secrets)
-        setup_envs.update(self._skypilot_predefined_env_vars(handle))
-        setup_envs['SKYPILOT_SETUP_NODE_IPS'] = '\n'.join(internal_ips)
-        setup_envs['SKYPILOT_SETUP_NODE_RANK'] = '0'
-        setup_envs[constants.SKYPILOT_SETUP_NUM_GPUS_PER_NODE] = (str(
-            self._get_num_gpus(task)))
-
-        setup_script = log_lib.make_task_bash_script(setup, env_vars=setup_envs)
-
-        if detach_setup:
-            # Write the setup script to the remote node via poll queue,
-            # so the later codegen-based execution finds it at the
-            # expected path (mirrors _dump_final_script in the regular
-            # _setup path which uses rsync).
-            remote_setup_file = (f'/tmp/sky_setup_'
-                                 f'{self.run_timestamp}')
-            write_cmd = (
-                f'cat > {remote_setup_file} '
-                f"<< 'SKYPILOT_SETUP_EOF'\n"  # pylint: disable=invalid-string-quote
-                f'{setup_script}\n'
-                f'SKYPILOT_SETUP_EOF')
-            write_task_id = queue.enqueue_task(cluster_name, TaskType.SETUP,
-                                               write_cmd)
-            queue.wait_for_completion(cluster_name, write_task_id, timeout=60)
-            self._setup_cmd = (f'/bin/bash {remote_setup_file}'
-                               f' 2>&1')
-            logger.info(ux_utils.finishing_message('Setup detached.'))
-            return
-
-        logger.info(ux_utils.starting_message('Running setup on 1 VM.'))
-
-        task_id = queue.enqueue_task(cluster_name,
-                                     TaskType.SETUP,
-                                     setup_script,
-                                     env_vars=setup_envs)
-
-        try:
-            exit_code, stdout, stderr = queue.wait_for_completion(cluster_name,
-                                                                  task_id,
-                                                                  timeout=3600)
-        except Exception as e:
-            raise RuntimeError(
-                f'Setup task failed for {cluster_name}: {e}') from e
-
-        setup_log_path = os.path.join(self.log_dir, 'setup-0.log')
-        os.makedirs(os.path.expanduser(self.log_dir), exist_ok=True)
-        with open(os.path.expanduser(setup_log_path), 'w',
-                  encoding='utf-8') as f:
-            f.write(stdout)
-            if stderr:
-                f.write('\n--- stderr ---\n')
-                f.write(stderr)
-
-        if exit_code != 0:
-            last_lines = '\n'.join(stdout.split('\n')[-10:])
-            err_msg = (f'Failed to setup with return code {exit_code}. '
-                       f'Check the details in log: {setup_log_path}')
-            if last_lines:
-                err_msg += (f'\n\n{colorama.Fore.RED}'
-                            '****** START Last lines of setup output ******'
-                            f'{colorama.Style.RESET_ALL}\n'
-                            f'{last_lines}'
-                            f'{colorama.Fore.RED}'
-                            '******* END Last lines of setup output *******'
-                            f'{colorama.Style.RESET_ALL}')
-            raise RuntimeError(err_msg)
-
-        end = time.time()
-        logger.debug(f'Setup via poll took {end - start} seconds.')
-        logger.info(
-            ux_utils.finishing_message('Setup completed.', setup_log_path))
-
-    def _exec_code_via_poll(self, handle: CloudVmRayResourceHandle,
-                            codegen: str, job_id: int,
-                            remote_log_dir: str) -> None:
-        """Submit job codegen via poll-based task queue (podman-hpc path).
-
-        The codegen script writes itself to a file, then calls
-        job_lib.scheduler.queue() to submit to Skylet's local scheduler.
-        The poll worker just executes this wrapper script.
-        """
-        cluster_name = handle.cluster_name_on_cloud
-        queue = get_task_queue()
-
-        file_name = f'sky_job_{job_id}'
-        script_path = os.path.join(SKY_REMOTE_APP_DIR, file_name)
-        remote_log_path = os.path.join(remote_log_dir, 'run.log')
-
-        mkdir_code = (f'mkdir -p {remote_log_dir} && '
-                      f'touch {remote_log_path}')
-        encoded_script = shlex.quote(codegen)
-        create_script_code = (f'{{ echo {encoded_script} > '
-                              f'{script_path}; }}')
-        job_submit_cmd = (f'{job_lib.JOB_CMD_IDENTIFIER.format(job_id)} && '
-                          f'{constants.SKY_PYTHON_CMD} -u {script_path} '
-                          f'> {remote_log_path} 2>&1')
-        code = job_lib.JobLibCodeGen.queue_job(job_id, job_submit_cmd)
-
-        # The full script: create dirs, write codegen, queue job.
-        full_script = f'{mkdir_code} && {create_script_code} && {code}'
-
-        task_id = queue.enqueue_task(cluster_name, TaskType.RUN, full_script)
-
-        try:
-            exit_code, stdout, stderr = queue.wait_for_completion(cluster_name,
-                                                                  task_id,
-                                                                  timeout=120)
-        except Exception as e:
-            raise RuntimeError(
-                f'Job submission failed for {cluster_name}: {e}') from e
-
-        if exit_code != 0:
-            output = stdout + stderr
-            backend_utils.check_stale_runtime_on_remote(exit_code, stderr,
-                                                        handle.cluster_name)
-            raise RuntimeError(
-                f'Failed to submit job {job_id} via poll worker: '
-                f'exit_code={exit_code}\n{output}')
-
     def _download_file(self, handle: CloudVmRayResourceHandle,
                        local_file_path: str, remote_file_path: str) -> None:
         """Syncs file from remote to local."""
@@ -4301,11 +4124,6 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
         """Executes generated code on the head node."""
         if remote_log_dir is None:
             remote_log_dir = self.log_dir
-
-        # For podman-hpc, deliver job submission via poll-based task queue.
-        if handle.is_slurm_podman_hpc():
-            self._exec_code_via_poll(handle, codegen, job_id, remote_log_dir)
-            return
 
         use_legacy = not handle.is_grpc_enabled_with_flag
         file_name = f'sky_job_{job_id}'
@@ -6085,26 +5903,6 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
             exceptions.FetchClusterInfoError: If the cluster info cannot be
                 fetched.
         """
-        # For Slurm+podman-hpc, deliver commands via the poll-based task
-        # queue. This avoids SSH to the login node (which can be flaky)
-        # and doesn't need get_command_runners() at all.
-        if handle.is_slurm_podman_hpc():
-            if under_remote_workdir:
-                cmd = f'cd {SKY_REMOTE_WORKDIR} && {cmd}'
-            queue = get_task_queue()
-            cluster_name = handle.cluster_name_on_cloud
-            task_id = queue.enqueue_task(cluster_name, TaskType.RUN, cmd)
-            try:
-                exit_code, stdout, stderr = queue.wait_for_completion(
-                    cluster_name, task_id, timeout=3600)
-            except Exception as e:  # pylint: disable=broad-except
-                if require_outputs:
-                    return 1, '', str(e)
-                return 1
-            if require_outputs:
-                return exit_code, stdout, stderr
-            return exit_code
-
         # This will try to fetch the head node IP if it is not cached.
         runners = handle.get_command_runners()
         head_runner = runners[0]
@@ -6801,12 +6599,13 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
             container_image = handle.launched_resources.extract_docker_image()
             is_podman_hpc = handle.is_slurm_podman_hpc()
             container_name = None
-            if container_image is not None and not is_podman_hpc:
-                # Pyxis/enroot: pass container name for --container-name
-                # flags on srun. podman-hpc doesn't use pyxis — the driver
-                # already runs inside the container via Dropbear SSH.
-                container_name = slurm_utils.pyxis_container_name(
-                    handle.cluster_name_on_cloud)
+            if container_image is not None:
+                if is_podman_hpc:
+                    container_name = slurm_utils.podman_hpc_container_name(
+                        handle.cluster_name_on_cloud)
+                else:
+                    container_name = slurm_utils.pyxis_container_name(
+                        handle.cluster_name_on_cloud)
 
             return task_codegen.SlurmCodeGen(
                 slurm_job_id,

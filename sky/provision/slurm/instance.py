@@ -18,7 +18,6 @@ from sky.adaptors import slurm
 from sky.provision import common
 from sky.provision import constants
 from sky.provision.slurm import utils as slurm_utils
-from sky.server.slurm_task_queue import get_task_queue
 from sky.skylet import constants as skylet_constants
 from sky.utils import command_runner
 from sky.utils import common_utils
@@ -264,17 +263,14 @@ def _sbatch_keep_alive_block(
     sky_cluster_home_dir: str,
     skypilot_runtime_dir: str,
     cluster_name_on_cloud: str,
-    poll_token: Optional[str] = None,
-    poll_pubkey_b64: Optional[str] = None,
-    api_server_url: Optional[str] = None,
 ) -> str:
     """Build the block that keeps the sbatch job alive.
 
     For most cases, this is just `sleep infinity` or `wait`.
     For podman-hpc with proctrack/cgroup, the batch step also launches
-    the Skylet and the poll worker: processes started via srun steps
-    get killed by cgroup cleanup, but processes started from the batch
-    step survive for the lifetime of the job.
+    the Skylet and Dropbear: processes started via srun steps get killed
+    by cgroup cleanup, but processes started from the batch step survive
+    for the lifetime of the job.
     """
     if container_image is None:
         return 'sleep infinity'
@@ -308,39 +304,6 @@ def _sbatch_keep_alive_block(
         f'DROPBEAR=$(command -v dropbear) && '
         f'"$DROPBEAR" -F -s -R -p 127.0.0.1:{dropbear_port}')
 
-    # Build poll worker launch block (if token + key available).
-    poll_worker_block = ''
-    if poll_token and poll_pubkey_b64 and api_server_url:
-        pubkey_file = f'{sky_cluster_home_dir}/.sky/.server_pubkey'
-        poll_log = f'{sky_cluster_home_dir}/.sky/poll_worker.log'
-        poll_worker_cmd = (
-            f'source {skypilot_runtime_dir}/skypilot-runtime/bin/activate && '
-            f'export HOME=/root && '
-            f'export SKYPILOT_POLL_TOKEN={shlex.quote(poll_token)} && '
-            f'echo "[poll-worker] Starting at $(date)" >> {poll_log} && '
-            f'echo "[poll-worker] API server: {api_server_url}" '
-            f'>> {poll_log} && '
-            f'echo "[poll-worker] Connectivity test..." >> {poll_log} && '
-            f'curl -s -o /dev/null -w '
-            f'"[poll-worker] curl %{{url}}: HTTP %{{http_code}} '
-            f'in %{{time_total}}s\\n" '
-            f'{shlex.quote(api_server_url)}/api/health '
-            f'>> {poll_log} 2>&1 || '
-            f'echo "[poll-worker] curl FAILED: $?" >> {poll_log} && '
-            f'python -m sky.provision.slurm.poll_worker '
-            f'--api-server-url {shlex.quote(api_server_url)} '
-            f'--cluster-name {shlex.quote(cluster_name_on_cloud)} '
-            f'--server-pubkey-file {pubkey_file} '
-            f'>> {poll_log} 2>&1')
-        poll_worker_block = (
-            '# Write server public key for poll worker auth.\n'
-            f'echo {shlex.quote(poll_pubkey_b64)} | '
-            f'base64 -d > {pubkey_file}\n'
-            '# Start poll worker inside the container.\n'
-            f'podman-hpc exec -d {shlex.quote(container_name)} '
-            f'bash -c {shlex.quote(poll_worker_cmd)}\n'
-            'echo "[sbatch] Poll worker started"\n')
-
     return ('# Wait for start_skylet signal, then launch services from\n'
             '# the batch step cgroup (survives srun step cleanup).\n'
             f'while [ ! -f {signal_file} ]; do sleep 1; done\n'
@@ -353,7 +316,6 @@ def _sbatch_keep_alive_block(
             f'podman-hpc exec -d {shlex.quote(container_name)} '
             f'bash -c {shlex.quote(skylet_cmd)}\n'
             f'echo "[sbatch] Skylet started from batch step"\n'
-            f'{poll_worker_block}'
             '# Keep allocation alive.\n'
             'wait')
 
@@ -648,34 +610,6 @@ def _create_virtual_instance(
                 if is_custom_registry:
                     container_image = f'{maybe_domain}#{maybe_path}'
     container_name = slurm_utils.pyxis_container_name(cluster_name_on_cloud)
-
-    # Generate poll token and signing keypair for the poll worker.
-    # The worker uses these to authenticate with the API server and
-    # verify that tasks are genuinely from this server.
-    poll_token = None
-    poll_pubkey_b64 = None
-    api_server_url = None
-    if container_runtime == 'podman-hpc':
-        # pylint: disable=import-outside-toplevel
-        import base64
-
-        # Import inside function to avoid circular import:
-        # sky.clouds → sky.provision.slurm.instance → sky.server.common
-        # → sky.data → sky.data.storage → sky.clouds.AWS()
-        from sky.server import common as server_common
-
-        # pylint: enable=import-outside-toplevel
-
-        queue = get_task_queue()
-        poll_token = queue.generate_token(cluster_name_on_cloud)
-        queue.store_token(cluster_name_on_cloud, poll_token)
-        pubkey_bytes = queue.generate_keypair(cluster_name_on_cloud)
-        poll_pubkey_b64 = base64.b64encode(pubkey_bytes).decode('ascii')
-        # Get API server URL. On a remote server this is the externally
-        # reachable URL (from SKYPILOT_API_SERVER_ENDPOINT env var or
-        # api_server.endpoint in config). The poll worker on the compute
-        # node must be able to reach this URL.
-        api_server_url = server_common.get_server_global_url()
 
     # Build custom sbatch directives from user config.
     custom_sbatch_directives = _build_custom_sbatch_directives(
@@ -1027,10 +961,7 @@ touch {sky_cluster_home_dir}/.hushlogin
 {f'touch {ready_signal}' if container_image is None else ''}
 {_sbatch_keep_alive_block(container_image, proctrack_type, container_runtime,
                           sky_cluster_home_dir, skypilot_runtime_dir,
-                          cluster_name_on_cloud,
-                          poll_token=poll_token,
-                          poll_pubkey_b64=poll_pubkey_b64,
-                          api_server_url=api_server_url)}
+                          cluster_name_on_cloud)}
 """
     # fmt: on
     # pylint: enable=line-too-long
@@ -1401,13 +1332,6 @@ def terminate_instances(
         # without cancelling the job — the job stays RUNNING if processes
         # survive SIGTERM.
         client.cancel_jobs_by_name(cluster_name_on_cloud)
-
-    # Clean up poll worker state (tokens, signing keys, pending tasks).
-    try:
-        get_task_queue().cleanup_cluster(cluster_name_on_cloud)
-    except Exception:  # pylint: disable=broad-except
-        logger.debug('Failed to cleanup poll worker state for %s',
-                     cluster_name_on_cloud)
 
     # Invalidate cached SSH-derived values for this cluster.
     invalidate_command_runner_cache(cluster_name_on_cloud)

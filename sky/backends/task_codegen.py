@@ -845,12 +845,34 @@ class SlurmCodeGen(TaskCodeGen):
         streaming_msg = self._get_job_started_msg()
 
         container_flags = ''
+        container_cmd_prefix = ''
         if self._container_name is not None:
-            # --container-remap-root must be passed on every srun to get
-            # correct $HOME
-            container_flags = (
-                ' --container-remap-root'
-                f' --container-name={shlex.quote(self._container_name)}:exec')
+            if self._is_podman_hpc:
+                # podman-hpc: re-enter the persistent container via
+                # `podman-hpc exec`. This is a command prefix, not srun
+                # flags, inserted between srun args and `/bin/bash`.
+                # Unlike Pyxis :exec, which inherits env from the srun
+                # task transparently, `podman-hpc exec` runs the inner
+                # bash in an isolated env. Forward env vars the executor
+                # and user run scripts need:
+                #   - All SLURM_* via podman's wildcard env inheritance,
+                #     so user scripts see the same SLURM_* set Pyxis
+                #     users see (rank, nodelist, step ID, NODEID,
+                #     LOCALID, etc.).
+                #   - SKY_RUNTIME_DIR so SKY_SLURM_PYTHON_CMD finds the
+                #     venv's python via SKY_PYTHON_PATH_FILE.
+                container_cmd_prefix = (
+                    'podman-hpc exec -i '
+                    '--env "SLURM_*" '
+                    '--env "SKY_RUNTIME_DIR=$SKY_RUNTIME_DIR" '
+                    f'{shlex.quote(self._container_name)} ')
+            else:
+                # Pyxis: --container-name=foo:exec is an srun flag.
+                # --container-remap-root must be passed on every srun to
+                # get correct $HOME.
+                quoted_name = shlex.quote(self._container_name)
+                container_flags = (' --container-remap-root'
+                                   f' --container-name={quoted_name}:exec')
 
         self._code += [
             sky_env_vars_dict_str,
@@ -947,19 +969,12 @@ class SlurmCodeGen(TaskCodeGen):
                         runner_args,
                     ])
                     bash_cmd = shlex.quote(' '.join(cmd_parts))
-                    if {self._is_podman_hpc}:
-                        # podman-hpc: already inside the container via
-                        # Dropbear SSH, srun not available. Run directly.
-                        # Source .profile to pick up SKY_RUNTIME_DIR so
-                        # the executor uses skypilot-runtime's Python.
-                        srun_cmd = f'. ~/.profile >/dev/null 2>&1; /bin/bash -c {{bash_cmd}}'
-                    else:
-                        srun_cmd = (
-                            "unset $(env | awk -F= '/^SLURM_/ && $1 !~ /^SLURM_CONF/ {{print $1}}') && "
-                            f'srun --export=ALL --quiet --unbuffered --kill-on-bad-exit --jobid={self._slurm_job_id} '
-                            f'--job-name=sky-{self.job_id}{{job_suffix}} --ntasks-per-node=1{container_flags} {{extra_flags}} '
-                            f'/bin/bash -c {{bash_cmd}}'
-                        )
+                    srun_cmd = (
+                        "unset $(env | awk -F= '/^SLURM_/ && $1 !~ /^SLURM_CONF/ {{print $1}}') && "
+                        f'srun --export=ALL --quiet --unbuffered --kill-on-bad-exit --jobid={self._slurm_job_id} '
+                        f'--job-name=sky-{self.job_id}{{job_suffix}} --ntasks-per-node=1{container_flags} {{extra_flags}} '
+                        f'{container_cmd_prefix}/bin/bash -c {{bash_cmd}}'
+                    )
 
                     def cleanup():
                         if script_path is not None:
