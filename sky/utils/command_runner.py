@@ -356,28 +356,20 @@ def ssh_options_list(
             'ProxyCommand': shlex.quote(ssh_proxy_command),
         })
     elif ssh_proxy_jump is not None:
-        if force_control_master:
-            # Use native ProxyJump so ControlMaster covers the full chain.
-            # The ProxyCommand conversion breaks ControlMaster because the
-            # inner SSH doesn't share the master socket.
-            arg_dict.update({
-                'ProxyJump': ssh_proxy_jump,
-            })
-        else:
-            # Convert ProxyJump to an implicit ProxyCommand, mirroring
-            # OpenSSH's behavior. This allows us to inject -E <log_file>
-            # because otherwise OpenSSH does not pass the log file to the
-            # derived ProxyCommand and we could only log it to stderr
-            # (with -v), which can be noisy.
-            # See: https://github.com/openssh/openssh-portable/blob/a6f8f793d427a831be1b350741faa4f34066d55f/ssh.c#L1355-L1382 # pylint: disable=line-too-long
-            derived_proxy_command = proxyjump_to_proxycommand(
-                ssh_proxy_jump, ssh_log_file, ssh_private_key,
-                ssh_certificate_file)
-            logger.debug(f'--- ProxyJump: {ssh_proxy_jump} -> '
-                         f'ProxyCommand: {derived_proxy_command} ---')
-            arg_dict.update({
-                'ProxyCommand': shlex.quote(derived_proxy_command),
-            })
+        # Always convert ProxyJump to a derived ProxyCommand. OpenSSH's
+        # native -o ProxyJump does NOT propagate -i / -o CertificateFile
+        # to the inner connection, so cert auth on the jump host fails
+        # ("Permission denied (publickey)"). The derived form embeds the
+        # key and cert explicitly in the inner ssh. ControlMaster on the
+        # outer connection still multiplexes the destination side.
+        # See: https://github.com/openssh/openssh-portable/blob/a6f8f793d427a831be1b350741faa4f34066d55f/ssh.c#L1355-L1382 # pylint: disable=line-too-long
+        derived_proxy_command = proxyjump_to_proxycommand(
+            ssh_proxy_jump, ssh_log_file, ssh_private_key, ssh_certificate_file)
+        logger.debug(f'--- ProxyJump: {ssh_proxy_jump} -> '
+                     f'ProxyCommand: {derived_proxy_command} ---')
+        arg_dict.update({
+            'ProxyCommand': shlex.quote(derived_proxy_command),
+        })
 
     return ssh_key_option + [
         x for y in (['-o', f'{k}={v}']
@@ -1169,19 +1161,41 @@ class SSHCommandRunner(CommandRunner):
             base = self.ssh_base_command(ssh_mode=SshMode.NON_INTERACTIVE,
                                          port_forward=None,
                                          connect_timeout=None)
-            check_cmd = base + ['-O', 'check']
+            # Use shell=True with ' '.join, matching how SSHCommandRunner
+            # invokes ssh elsewhere. ssh_options_list shlex.quote()s the
+            # ProxyCommand value to be safe for shell-mode invocation; if
+            # we used subprocess.run with a list (no shell), the outer
+            # quotes would be passed through to ssh and break system()'s
+            # `/bin/sh -c <value>` invocation (the shell would see the
+            # whole quoted string as a single word).
+            check_cmd = ' '.join(base + ['-O', 'check'])
             rc = subprocess.call(check_cmd,
+                                 shell=True,
                                  stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL)
             if rc == 0:
                 return
-            start_cmd = base + ['-fN']
-            logger.debug('Warming up ControlMaster: %s', ' '.join(start_cmd))
-            rc = subprocess.call(start_cmd,
-                                 stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
-            if rc != 0:
-                logger.warning('ControlMaster warmup failed (rc=%d)', rc)
+            # Override LogLevel=ERROR (set in ssh_options_list) with INFO
+            # so connection-level errors surface in stderr. ssh takes the
+            # first value of each -o option, so we replace rather than
+            # append.
+            warm_base = [
+                'LogLevel=INFO' if part == 'LogLevel=ERROR' else part
+                for part in base
+            ]
+            start_cmd = ' '.join(warm_base + ['-fN'])
+            logger.debug('Warming up ControlMaster: %s', start_cmd)
+            result = subprocess.run(start_cmd,
+                                    shell=True,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE,
+                                    check=False)
+            if result.returncode != 0:
+                stderr = result.stderr.decode('utf-8', errors='replace').strip()
+                logger.warning(
+                    'ControlMaster warmup failed (rc=%d).\nCommand: %s\n'
+                    'stderr: %s', result.returncode, start_cmd, stderr or
+                    '(empty)')
 
     def _retry_with_interactive_auth(
             self, session_id: str, command: List[str], log_path: str,
