@@ -134,6 +134,13 @@ setup_commands:
     fi
     {{ setup_sky_dirs_commands }}
     {{ conda_installation_commands }}
+    # Force uv to use its own managed Python (downloaded under
+    # $UV_PYTHON_INSTALL_DIR = runtime dir) rather than the container's
+    # system Python. Otherwise the venv shebangs symlink to a path like
+    # /usr/local/bin/python3.10 that exists in the container image but
+    # not on the compute-node host, breaking the Pyxis-pattern codegen
+    # which runs Python on the host outside the container.
+    export UV_PYTHON_PREFERENCE=only-managed
     {{ uv_installation_commands }}
     {{ skypilot_wheel_installation_commands }}
     {{ copy_skypilot_templates_commands }}

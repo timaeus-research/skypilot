@@ -2517,71 +2517,6 @@ class CloudVmRayResourceHandle(backends.backend.ResourceHandle):
                 cached_info.provider_config.get('container_runtime')
                 == 'podman-hpc')
 
-    def get_container_ssh_runner(self) -> command_runner.SSHCommandRunner:
-        """Get an SSH runner that connects into the container via Dropbear.
-
-        Builds a direct SSH path bypassing the WebSocket proxy:
-        local → login node → srun socat → Dropbear → container.
-        The WebSocket proxy can't be used from the API server because
-        it would deadlock (the server would route through itself).
-
-        Processes started this way inherit the batch step's cgroup
-        and survive srun step cleanup — same as Vast/RunPod where
-        SSH lands inside Docker.
-        """
-        cached_info = self.cached_cluster_info
-        assert cached_info is not None and cached_info.provider_config
-        ssh_config = cached_info.provider_config['ssh']
-        head_instance = cached_info.get_head_instance()
-        assert head_instance is not None
-
-        job_id = head_instance.tags['job_id']
-        node = head_instance.tags['node']
-        container_name = slurm_utils.podman_hpc_container_name(
-            self.cluster_name_on_cloud)
-
-        # Write a proxy script that SSH's to the login node and runs
-        # srun socat to reach Dropbear. Using a script file avoids
-        # nested quoting issues with inline ProxyCommand.
-        proxy_script_path = os.path.expanduser(
-            f'~/.sky/generated/ssh-proxy-{self.cluster_name}.sh')
-        socat_cmd = (f'srun --overlap --quiet --unbuffered '
-                     f'--jobid={job_id} --nodelist={node} '
-                     f'--nodes=1 --ntasks=1 '
-                     f'podman-hpc exec -i {container_name} '
-                     f'socat STDIO '
-                     f'TCP:127.0.0.1:{slurm_utils.PODMAN_HPC_DROPBEAR_PORT}')
-        proxy_script = '#!/bin/bash\n'
-        proxy_script += 'exec ssh -T'
-        if ssh_config.get('private_key'):
-            proxy_script += f' -i {ssh_config["private_key"]}'
-        if ssh_config.get('certificate_file'):
-            proxy_script += (f' -o CertificateFile='
-                             f'{ssh_config["certificate_file"]}')
-        proxy_script += (' -o StrictHostKeyChecking=no'
-                         ' -o UserKnownHostsFile=/dev/null'
-                         ' -o LogLevel=ERROR')
-        if ssh_config.get('proxyjump'):
-            proxy_script += f' -J {ssh_config["proxyjump"]}'
-        proxy_script += (f' {ssh_config["user"]}@{ssh_config["hostname"]}'
-                         f' {shlex.quote(socat_cmd)}\n')
-
-        os.makedirs(os.path.dirname(proxy_script_path), exist_ok=True)
-        with open(proxy_script_path, 'w', encoding='utf-8') as f:
-            f.write(proxy_script)
-        os.chmod(proxy_script_path, 0o755)
-
-        ssh_key = os.path.expanduser(
-            cluster_utils.SSHConfigHelper.ssh_cluster_key_path.format(
-                self.cluster_name))
-        return command_runner.SSHCommandRunner(
-            ('localhost', 22),
-            'root',
-            ssh_key,
-            ssh_proxy_command=proxy_script_path,
-            disable_control_master=True,
-        )
-
     def _open_and_update_skylet_tunnel(self) -> SSHTunnelInfo:
         """Opens an SSH tunnel to the Skylet on the head node,
         updates the cluster handle, and persists it to the database."""
@@ -2589,11 +2524,8 @@ class CloudVmRayResourceHandle(backends.backend.ResourceHandle):
         # There could be a race condition here, as multiple processes may
         # attempt to open the same port at the same time.
         for attempt in range(max_attempts):
-            if self.is_slurm_podman_hpc():
-                head_runner = self.get_container_ssh_runner()
-            else:
-                runners = self.get_command_runners()
-                head_runner = runners[0]
+            runners = self.get_command_runners()
+            head_runner = runners[0]
             local_port = random.randint(10000, 65535)
             try:
                 ssh_tunnel_proc = backend_utils.open_ssh_tunnel(
@@ -4127,11 +4059,22 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
 
         use_legacy = not handle.is_grpc_enabled_with_flag
         file_name = f'sky_job_{job_id}'
-        script_path = os.path.join(SKY_REMOTE_APP_DIR, file_name)
+        # podman-hpc: host HOME (NFS cluster dir) and container HOME
+        # (bind-mounted node-local runtime dir) differ, so '~/.sky/sky_app/'
+        # resolves to different files in each context. Use the runtime
+        # dir's absolute path (populated into provider_config by the
+        # Slurm provisioner) which is bind-mounted at the same path in
+        # both.
+        app_dir = SKY_REMOTE_APP_DIR
+        if handle.is_slurm_podman_hpc():
+            cached_info = handle.cached_cluster_info
+            assert cached_info is not None and cached_info.provider_config
+            runtime_dir = cached_info.provider_config['skypilot_runtime_dir']
+            app_dir = f'{runtime_dir}/.sky/sky_app'
+        script_path = os.path.join(app_dir, file_name)
         remote_log_path = os.path.join(remote_log_dir, 'run.log')
 
-        def _dump_code_to_file(codegen: str,
-                               target_dir: str = SKY_REMOTE_APP_DIR) -> None:
+        def _dump_code_to_file(codegen: str, target_dir: str = app_dir) -> None:
             with tempfile.NamedTemporaryFile('w', prefix='sky_app_') as fp:
                 fp.write(codegen)
                 fp.flush()
@@ -4157,23 +4100,25 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
             # Do not use &>, which is not POSIX and may not work.
             # Note that the order of ">filename 2>&1" matters.
             f'> {remote_log_path} 2>&1')
-        code = job_lib.JobLibCodeGen.queue_job(job_id, job_submit_cmd)
-
-        # For Slurm, we need to wait for the job to complete before exiting,
-        # because Slurm's proctrack/cgroup kills all processes when the srun
-        # job step ends, including child processes launched as a separate
-        # process group.
-        # So this keeps srun alive so the job driver process that was spawned
-        # (and runs in the background) by job_lib.JobScheduler.schedule_step()
-        # does not get killed.
-        # Note: proctrack/cgroup is enabled by default on Nebius' Managed
-        # Soperator.
         is_slurm = isinstance(handle.launched_resources.cloud, clouds.Slurm)
-        # For Slurm with pyxis (legacy path), we need to wait for the
-        # job to complete before exiting, because Slurm's proctrack/cgroup
-        # kills all processes when the srun job step ends.
-        # For podman-hpc, gRPC is enabled so this code path isn't reached.
-        if is_slurm:
+        # For Slurm-podman-hpc we use queue_job_no_dispatch: insert
+        # into pending_jobs but do NOT spawn the driver synchronously.
+        # If we did, the driver would inherit the srun --overlap step's
+        # cgroup and be killed when the step ends (nohup does not
+        # escape cgroups). The skylet (running in the keep-alive
+        # sbatch's batch step) picks up the pending job via its
+        # FastJobDispatchEvent and spawns the driver as its own
+        # child, so the driver survives SSH disconnects and outlives
+        # any single submission.
+        if handle.is_slurm_podman_hpc():
+            code = job_lib.JobLibCodeGen.queue_job_no_dispatch(
+                job_id, job_submit_cmd)
+        else:
+            code = job_lib.JobLibCodeGen.queue_job(job_id, job_submit_cmd)
+
+        # For Slurm pyxis (legacy path) we keep wait_for_job_completion
+        # to hold the srun job step open while the driver runs.
+        if is_slurm and not handle.is_slurm_podman_hpc():
             wait_code = job_lib.JobLibCodeGen.wait_for_job(job_id)
             code = code + ' && ' + wait_code
 
@@ -4252,15 +4197,22 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                 _dump_code_to_file(codegen)
                 job_submit_cmd = f'{mkdir_code} && {code}'
 
-            # For Slurm, run in background so that SSH returns immediately.
-            # This is needed because we add the wait_for_job code above
-            # which makes the command block until the job completes.
+            # For Pyxis the cmd ends with wait_for_job_completion (to
+            # keep the srun step alive while the driver runs), so we
+            # need run_in_background=True for SSH to return without
+            # blocking for the full job duration. For podman-hpc the
+            # cmd is short (queue_job_no_dispatch — just inserts into
+            # pending_jobs and returns; the skylet spawns the driver),
+            # so we run synchronously. We've also observed
+            # run_in_background=True silently fails on the podman-hpc
+            # path for reasons not yet diagnosed.
+            run_in_bg = is_slurm and not handle.is_slurm_podman_hpc()
             returncode, stdout, stderr = self.run_on_head(
                 handle,
                 job_submit_cmd,
                 stream_logs=False,
                 require_outputs=True,
-                run_in_background=is_slurm)
+                run_in_background=run_in_bg)
             # Happens when someone calls `sky exec` but remote is outdated for
             # running a job. Necessitating calling `sky launch`.
             backend_utils.check_stale_runtime_on_remote(returncode, stderr,
@@ -4282,7 +4234,7 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                     job_submit_cmd,
                     stream_logs=False,
                     require_outputs=True,
-                    run_in_background=is_slurm)
+                    run_in_background=run_in_bg)
 
             subprocess_utils.handle_returncode(
                 returncode,

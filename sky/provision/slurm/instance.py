@@ -56,13 +56,15 @@ _SBATCH_PROTECTED_OPTIONS = frozenset({
     'output',
     'error',
     'nodes',
-    'time',
     'wait-all-nodes',
     'no-requeue',
     'cpus-per-task',
     'mem',
     'gres',
     'partition',
+    # Note: --time is intentionally NOT protected. SkyPilot does not
+    # set it itself, and clusters with QoS MaxWall require users to
+    # specify it. Users set it via sbatch_options.time in config.
 })
 
 
@@ -277,24 +279,15 @@ def _sbatch_keep_alive_block(
     if container_runtime != 'podman-hpc' or proctrack_type != 'cgroup':
         return 'wait'
 
-    # podman-hpc + proctrack/cgroup: wait for start_skylet_on_head_node
-    # to signal us, then launch the Skylet from the batch step's cgroup.
     container_name = slurm_utils.podman_hpc_container_name(
         cluster_name_on_cloud)
-    # Signal file in runtime dir (node-local /tmp) — visible from both
-    # the host (sbatch watches it) and the container (touch writes it
-    # via $HOME which is /root = skypilot_runtime_dir).
     signal_file = (f'{skypilot_runtime_dir}/'
                    f'{skylet_constants.SLURM_SKYLET_START_SIGNAL}')
     skylet_cmd = (
         f'source {skypilot_runtime_dir}/skypilot-runtime/bin/activate && '
-        f'export HOME=/root && '
+        f'export HOME={sky_cluster_home_dir} && '
         f'export SKY_RUNTIME_DIR={skypilot_runtime_dir} && '
         f'python -m sky.skylet.attempt_skylet')
-    # Set up authorized_keys and start persistent Dropbear inside the
-    # container. Both run from the batch step's cgroup so they survive
-    # srun step cleanup. Dropbear persists for the job lifetime, so SSH
-    # sessions (and their children like tmux/nohup) also survive.
     auth_keys_src = f'{sky_cluster_home_dir}/.ssh/authorized_keys'
     dropbear_port = slurm_utils.PODMAN_HPC_DROPBEAR_PORT
     setup_and_dropbear_cmd = (
@@ -304,19 +297,13 @@ def _sbatch_keep_alive_block(
         f'DROPBEAR=$(command -v dropbear) && '
         f'"$DROPBEAR" -F -s -R -p 127.0.0.1:{dropbear_port}')
 
-    return ('# Wait for start_skylet signal, then launch services from\n'
-            '# the batch step cgroup (survives srun step cleanup).\n'
-            f'while [ ! -f {signal_file} ]; do sleep 1; done\n'
+    return (f'while [ ! -f {signal_file} ]; do sleep 1; done\n'
             f'rm -f {signal_file}\n'
-            '# Start persistent Dropbear SSH server inside the container.\n'
             f'podman-hpc exec -d {shlex.quote(container_name)} '
             f'bash -c {shlex.quote(setup_and_dropbear_cmd)}\n'
             f'echo "[sbatch] Dropbear started on port {dropbear_port}"\n'
-            '# Start Skylet inside the container.\n'
-            f'podman-hpc exec -d {shlex.quote(container_name)} '
-            f'bash -c {shlex.quote(skylet_cmd)}\n'
-            f'echo "[sbatch] Skylet started from batch step"\n'
-            '# Keep allocation alive.\n'
+            f'bash -c {shlex.quote(skylet_cmd)} &\n'
+            f'echo "[sbatch] Skylet started from batch step on host"\n'
             'wait')
 
 
@@ -744,7 +731,12 @@ echo "[container-init] Packages installed in $((SECONDS - INIT_START))s"
                 f'{"--label " if num_nodes > 1 else ""}--unbuffered '
                 f'--nodes={num_nodes} --ntasks-per-node=1 '
                 f'podman-hpc run --gpu '
-                f'--env SLURM_PROCID=$SLURM_PROCID '
+                # Use podman's name-only --env form so SLURM_PROCID is
+                # copied from the per-task env srun sets, not expanded
+                # by the outer batch-step shell (which would always be
+                # 0). Matches the wildcard env trick used by the codegen
+                # for run-time exec.
+                f'--env SLURM_PROCID '
                 f'--env SKYPILOT_NFS_HOME={remote_home_dir} '
                 f'--name {shlex.quote(podman_container_name)} '
                 f'--replace '
@@ -920,12 +912,23 @@ cleanup() {{
     srun --nodes={num_nodes} --ntasks-per-node=1 enroot remove -f {shlex.quote(_enroot_container_name_global_scope(cluster_name_on_cloud))} 2>/dev/null || true
     # Remove podman-hpc container, if it exists.
     srun --nodes={num_nodes} --ntasks-per-node=1 podman-hpc rm -f {shlex.quote(slurm_utils.podman_hpc_container_name(cluster_name_on_cloud))} 2>/dev/null || true
-    # Clean up sky runtime directory on each node.
+    # Clean up sky runtime directory on each node. Files created
+    # inside the rootless podman container (e.g. /root/.uv/python/*)
+    # are owned by a host subuid that the user can't rm directly,
+    # so we run rm inside `podman-hpc unshare` (which maps the
+    # current user back to uid 0 within their subuid range), and
+    # fall back to plain rm for non-podman-hpc paths.
     # NOTE: We can do this because --nodes for both this srun and the
     # sbatch is the same number. Otherwise, there are no guarantees
     # that this srun will run on the same subset of nodes as the srun
     # that created the sky directories.
-    srun --nodes={num_nodes} rm -rf {skypilot_runtime_dir}
+    srun --nodes={num_nodes} bash -c '\
+        if command -v podman-hpc >/dev/null 2>&1; then \
+            podman-hpc unshare rm -rf {skypilot_runtime_dir} 2>/dev/null || \
+                rm -rf {skypilot_runtime_dir} 2>/dev/null || true; \
+        else \
+            rm -rf {skypilot_runtime_dir} 2>/dev/null || true; \
+        fi'
     rm -rf {sky_cluster_home_dir}
     exit $saved_exit
 }}
@@ -1169,7 +1172,6 @@ def get_cluster_info(
         region: str,
         cluster_name_on_cloud: str,
         provider_config: Optional[Dict[str, Any]] = None) -> common.ClusterInfo:
-    del region
     assert provider_config is not None, cluster_name_on_cloud
 
     # The SSH host is the remote machine running slurmctld daemon.
@@ -1220,6 +1222,17 @@ def get_cluster_info(
     job_id = running_jobs[0]
     # Running jobs should already have nodes allocated
     nodes, node_ips = client.get_job_nodes(job_id)
+
+    # Expose the per-cluster runtime dir so the backend can build paths
+    # (e.g. for sky_app/sky_job_*) that resolve identically on the host
+    # and inside the podman-hpc container, where HOME differs but the
+    # runtime dir is bind-mounted at the same absolute path in both.
+    tmpdir = skypilot_config.get_effective_region_config(cloud='slurm',
+                                                         region=region,
+                                                         keys=('tmpdir',),
+                                                         default_value=None)
+    provider_config['skypilot_runtime_dir'] = _skypilot_runtime_dir(
+        tmpdir, cluster_name_on_cloud)
 
     instances = {
         f'{slurm_utils.instance_id(job_id, node)}': [
@@ -1389,7 +1402,10 @@ def _build_podman_hpc_args(cluster_name_on_cloud: str,
 # (remote_home_dir, workdir, tmpdir, has_container) are static for the
 # lifetime of a cluster, so we cache them to avoid SSH round-trips on
 # every call.
-_command_runner_cache: Dict[str, Dict[str, Any]] = {}
+# Keyed by (slurm_cluster_name, cluster_name_on_cloud) so that a single
+# sky launch failing over between Slurm clusters (e.g. a6o → a6n) does
+# not reuse the previous cluster's remote_home_dir / workdir / tmpdir.
+_command_runner_cache: Dict[Tuple[Optional[str], str], Dict[str, Any]] = {}
 _command_runner_cache_lock = threading.Lock()
 
 
@@ -1399,7 +1415,9 @@ def invalidate_command_runner_cache(cluster_name_on_cloud: str) -> None:
     Call this when a cluster is torn down or reprovisioned.
     """
     with _command_runner_cache_lock:
-        _command_runner_cache.pop(cluster_name_on_cloud, None)
+        for key in list(_command_runner_cache.keys()):
+            if key[1] == cluster_name_on_cloud:
+                _command_runner_cache.pop(key, None)
 
 
 def get_command_runners(
@@ -1454,8 +1472,9 @@ def get_command_runners(
 
     # Use cached SSH-derived values if available. These values (home dir,
     # env vars, container marker) are static for the lifetime of a cluster.
+    cache_key = (provider_config.get('cluster'), cluster_name_on_cloud)
     with _command_runner_cache_lock:
-        cached = _command_runner_cache.get(cluster_name_on_cloud)
+        cached = _command_runner_cache.get(cache_key)
 
     if cached is not None:
         remote_home_dir = cached['remote_home_dir']
@@ -1503,7 +1522,7 @@ def get_command_runners(
         has_container = client.check_file_exists(container_marker)
 
         with _command_runner_cache_lock:
-            _command_runner_cache[cluster_name_on_cloud] = {
+            _command_runner_cache[cache_key] = {
                 'remote_home_dir': remote_home_dir,
                 'workdir': workdir,
                 'tmpdir': tmpdir,

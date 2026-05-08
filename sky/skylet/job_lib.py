@@ -288,6 +288,22 @@ class JobScheduler:
         self.schedule_step()
 
     @init_db
+    def enqueue_pending_only(self, job_id: int, cmd: str) -> None:
+        """Enqueue without spawning the driver.
+
+        Used when the caller is in a transient process group (e.g., a
+        Slurm srun --overlap step) whose cgroup will be torn down on
+        exit, killing any nohup'd children. The skylet's periodic
+        schedule_step will pick the job up and spawn the driver as
+        its own child instead.
+        """
+        assert _DB is not None
+        _DB.cursor.execute('INSERT INTO pending_jobs VALUES (?,?,?,?)',
+                           (job_id, cmd, 0, int(time.time())))
+        _DB.conn.commit()
+        set_status(job_id, JobStatus.PENDING)
+
+    @init_db
     def remove_job_no_lock(self, job_id: int) -> None:
         assert _DB is not None
         _DB.cursor.execute(f'DELETE FROM pending_jobs WHERE job_id={job_id!r}')
@@ -1298,6 +1314,16 @@ class JobLibCodeGen:
     def queue_job(cls, job_id: int, cmd: str) -> str:
         code = [
             'job_lib.scheduler.queue('
+            f'{job_id!r},'
+            f'{cmd!r})',
+        ]
+        return cls._build(code)
+
+    @classmethod
+    def queue_job_no_dispatch(cls, job_id: int, cmd: str) -> str:
+        """Like queue_job but defers driver spawn to the skylet."""
+        code = [
+            'job_lib.scheduler.enqueue_pending_only('
             f'{job_id!r},'
             f'{cmd!r})',
         ]
