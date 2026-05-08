@@ -37,7 +37,7 @@ def _sbatch_log_path(base_dir: str, job_id: str) -> str:
     return f'{base_dir}/{PROVISION_SCRIPTS_DIRECTORY_NAME}/slurm-{job_id}.out'
 
 
-_DEFAULT_POLL_INTERVAL_SECONDS = 10
+_DEFAULT_POLL_INTERVAL_SECONDS = 2
 # Default KillWait is 30 seconds, so we add some buffer time here.
 _JOB_TERMINATION_TIMEOUT_SECONDS = 60
 # Sentinel for safe attribute access on optional JobInfo.
@@ -534,10 +534,12 @@ def _create_virtual_instance(
         ssh_key,
         ssh_proxy_command=ssh_proxy_command,
         ssh_proxy_jump=ssh_proxy_jump,
+        force_control_master=True,
         enable_interactive_auth=True,
         disable_identities_only=not identities_only,
         ssh_certificate_file=ssh_certificate_file,
     )
+    login_node_runner.warmup_control_master()
     remote_home_dir = login_node_runner.get_remote_home_dir()
 
     # Fetch the remote host's environment. Needed to:
@@ -657,8 +659,17 @@ def _create_virtual_instance(
 set -e
 echo "[container-init] Starting..."
 INIT_START=$SECONDS
-apt-get update || echo "[container-init] WARNING: apt-get update had errors (continuing)"
-apt-get install -y ca-certificates rsync curl git wget fuse
+# Skip apt-get if all required binaries are already in the image.
+if command -v rsync >/dev/null 2>&1 && \
+   command -v curl >/dev/null 2>&1 && \
+   command -v git >/dev/null 2>&1 && \
+   command -v wget >/dev/null 2>&1 && \
+   command -v fusermount >/dev/null 2>&1; then
+  echo "[container-init] All packages already present, skipping apt-get"
+else
+  apt-get update || echo "[container-init] WARNING: apt-get update had errors (continuing)"
+  apt-get install -y ca-certificates rsync curl git wget fuse
+fi
 # Persist the container's PATH and LD_LIBRARY_PATH for Dropbear SSH
 # sessions. Dropbear starts login shells which source .profile (not
 # .bashrc). Without this, Dockerfile ENV vars like /usr/local/bin in
@@ -669,7 +680,7 @@ echo "export PATH=\\"$PATH\\"" >> ~/.profile
 echo "export LD_LIBRARY_PATH=\\"/usr/lib64:$LD_LIBRARY_PATH\\"" >> ~/.profile
 # sudo is not available in rootless containers; alias it to no-op.
 echo 'alias sudo=""' >> ~/.profile
-echo "[container-init] Packages installed in $((SECONDS - INIT_START))s"
+echo "[container-init] Done in $((SECONDS - INIT_START))s"
 """
         else:
             # Pyxis containers persist via :create/:exec, so packages
@@ -947,7 +958,17 @@ rm -f {ready_signal}
 # Clean any leftover runtime dir from a previous job on the same node
 # (e.g. a zombie job whose cleanup trap never ran), then recreate it.
 # This prevents stale miniconda/venv dirs from breaking setup.
-srun --nodes={num_nodes} rm -rf {skypilot_runtime_dir}
+# Files created inside a rootless podman container are owned by a host
+# subuid the user can't rm directly, so we use `podman-hpc unshare`
+# (which maps the user back to uid 0 within their subuid range) and
+# fall back to plain rm for non-podman-hpc paths.
+srun --nodes={num_nodes} bash -c '\
+    if command -v podman-hpc >/dev/null 2>&1; then \
+        podman-hpc unshare rm -rf {skypilot_runtime_dir} 2>/dev/null || \
+            rm -rf {skypilot_runtime_dir} 2>/dev/null || true; \
+    else \
+        rm -rf {skypilot_runtime_dir} 2>/dev/null || true; \
+    fi'
 # Create sky runtime directory on each node, including .sky/sky_app
 # which is needed under the runtime dir for podman-hpc (where the
 # runtime dir is mounted as /root inside the container).
@@ -1558,6 +1579,7 @@ def get_command_runners(
             ssh_proxy_jump=login_node_ssh_proxy_jump,
             ssh_proxy_command=login_node_ssh_proxy_command,
             ssh_control_name=ssh_control_name,
+            force_control_master=True,
             container_args=container_args,
             enable_interactive_auth=True,
             # Allow ssh-agent and default key fallback for Slurm.

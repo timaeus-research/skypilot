@@ -262,6 +262,7 @@ def ssh_options_list(
     connect_timeout: Optional[int] = None,
     port: int = 22,
     disable_control_master: Optional[bool] = False,
+    force_control_master: bool = False,
     escape_percent_expand: bool = False,
     ssh_log_file: Optional[str] = None,
     disable_identities_only: bool = False,
@@ -316,9 +317,10 @@ def ssh_options_list(
     #
     # Similarly for ssh_proxy_jump, where we've also observed flakiness that may
     # occassionally cause ssh to error with exit code 255.
-    if (ssh_control_name is not None and docker_ssh_proxy_command is None and
-            ssh_proxy_command is None and ssh_proxy_jump is None and
-            not disable_control_master):
+    if (ssh_control_name is not None and not disable_control_master and
+        (force_control_master or
+         (docker_ssh_proxy_command is None and ssh_proxy_command is None and
+          ssh_proxy_jump is None))):
         control_path = f'{_ssh_control_path(ssh_control_name)}/%C'
         if escape_percent_expand:
             control_path = control_path.replace('%', '%%')
@@ -354,18 +356,28 @@ def ssh_options_list(
             'ProxyCommand': shlex.quote(ssh_proxy_command),
         })
     elif ssh_proxy_jump is not None:
-        # Convert ProxyJump to an implicit ProxyCommand, mirroring OpenSSH's
-        # behavior. This allows us to inject -E <log_file> because otherwise
-        # OpenSSH does not pass the log file to the derived ProxyCommand and
-        # we could only log it to stderr (with -v), which can be noisy.
-        # See: https://github.com/openssh/openssh-portable/blob/a6f8f793d427a831be1b350741faa4f34066d55f/ssh.c#L1355-L1382 # pylint: disable=line-too-long
-        derived_proxy_command = proxyjump_to_proxycommand(
-            ssh_proxy_jump, ssh_log_file, ssh_private_key, ssh_certificate_file)
-        logger.debug(f'--- ProxyJump: {ssh_proxy_jump} -> '
-                     f'ProxyCommand: {derived_proxy_command} ---')
-        arg_dict.update({
-            'ProxyCommand': shlex.quote(derived_proxy_command),
-        })
+        if force_control_master:
+            # Use native ProxyJump so ControlMaster covers the full chain.
+            # The ProxyCommand conversion breaks ControlMaster because the
+            # inner SSH doesn't share the master socket.
+            arg_dict.update({
+                'ProxyJump': ssh_proxy_jump,
+            })
+        else:
+            # Convert ProxyJump to an implicit ProxyCommand, mirroring
+            # OpenSSH's behavior. This allows us to inject -E <log_file>
+            # because otherwise OpenSSH does not pass the log file to the
+            # derived ProxyCommand and we could only log it to stderr
+            # (with -v), which can be noisy.
+            # See: https://github.com/openssh/openssh-portable/blob/a6f8f793d427a831be1b350741faa4f34066d55f/ssh.c#L1355-L1382 # pylint: disable=line-too-long
+            derived_proxy_command = proxyjump_to_proxycommand(
+                ssh_proxy_jump, ssh_log_file, ssh_private_key,
+                ssh_certificate_file)
+            logger.debug(f'--- ProxyJump: {ssh_proxy_jump} -> '
+                         f'ProxyCommand: {derived_proxy_command} ---')
+            arg_dict.update({
+                'ProxyCommand': shlex.quote(derived_proxy_command),
+            })
 
     return ssh_key_option + [
         x for y in (['-o', f'{k}={v}']
@@ -391,6 +403,12 @@ class CommandRunner:
     def __init__(self, node: Tuple[Any, Any], **kwargs):
         del kwargs  # Unused.
         self.node = node
+
+    def warmup_control_master(self) -> None:
+        """Pre-establish a persistent connection if the runner supports it.
+
+        Default is a no-op; SSH-based runners override this.
+        """
 
     @property
     def node_id(self) -> str:
@@ -944,6 +962,7 @@ class SSHCommandRunner(CommandRunner):
         ssh_proxy_jump: Optional[str] = None,
         docker_user: Optional[str] = None,
         disable_control_master: Optional[bool] = False,
+        force_control_master: bool = False,
         port_forward_execute_remote_command: Optional[bool] = False,
         enable_interactive_auth: bool = False,
         disable_identities_only: bool = False,
@@ -976,6 +995,10 @@ class SSHCommandRunner(CommandRunner):
             disable_control_master: bool; specifies either or not the ssh
                 command will utilize ControlMaster. We currently disable
                 it for k8s instance.
+            force_control_master: If True, enable ControlMaster even when
+                ssh_proxy_command or ssh_proxy_jump is set. Useful for Slurm
+                where SSH latency through proxy jumps makes multiplexing
+                critical for performance.
             port_forward_execute_remote_command: bool; specifies whether to
                 add -N to the port forwarding command. This is useful if you
                 want to run a command on the remote machine to make sure the
@@ -1001,6 +1024,7 @@ class SSHCommandRunner(CommandRunner):
         self.disable_control_master = (
             disable_control_master or
             control_master_utils.should_disable_control_master())
+        self.force_control_master = force_control_master
         self.disable_identities_only = disable_identities_only
         # Ensure SSH key is available. For SkyPilot-managed keys, create from
         # database. For external keys (e.g., Slurm clusters), verify existence.
@@ -1119,10 +1143,45 @@ class SSHCommandRunner(CommandRunner):
             port=self.port,
             connect_timeout=connect_timeout,
             disable_control_master=self.disable_control_master,
+            force_control_master=self.force_control_master,
             ssh_log_file=ssh_log_file,
             disable_identities_only=self.disable_identities_only,
             ssh_certificate_file=self.ssh_certificate_file,
         ) + [f'{self.ssh_user}@{self.ip}']
+
+    def warmup_control_master(self) -> None:
+        """Pre-establish a ControlMaster SSH connection.
+
+        Starts a background master connection so subsequent SSH operations
+        multiplex over it (~0s) instead of each opening a fresh connection.
+        Safe to call multiple times; ssh -O check is a no-op if the master
+        is already running. Uses a file lock to prevent races when multiple
+        runners target the same host concurrently.
+        """
+        if self.ssh_control_name is None or self.disable_control_master:
+            return
+        control_dir = _ssh_control_path(self.ssh_control_name)
+        if control_dir is None:
+            return
+        lock_path = os.path.join(control_dir, '.warmup.lock')
+        import filelock  # pylint: disable=import-outside-toplevel
+        with filelock.FileLock(lock_path, timeout=30):
+            base = self.ssh_base_command(ssh_mode=SshMode.NON_INTERACTIVE,
+                                         port_forward=None,
+                                         connect_timeout=None)
+            check_cmd = base + ['-O', 'check']
+            rc = subprocess.call(check_cmd,
+                                 stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+            if rc == 0:
+                return
+            start_cmd = base + ['-fN']
+            logger.debug('Warming up ControlMaster: %s', ' '.join(start_cmd))
+            rc = subprocess.call(start_cmd,
+                                 stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+            if rc != 0:
+                logger.warning('ControlMaster warmup failed (rc=%d)', rc)
 
     def _retry_with_interactive_auth(
             self, session_id: str, command: List[str], log_path: str,
@@ -1462,6 +1521,7 @@ class SSHCommandRunner(CommandRunner):
                 docker_ssh_proxy_command=docker_ssh_proxy_command,
                 port=self.port,
                 disable_control_master=self.disable_control_master,
+                force_control_master=self.force_control_master,
                 disable_identities_only=self.disable_identities_only,
                 ssh_certificate_file=self.ssh_certificate_file))
         rsh_option = f'ssh {ssh_options}'

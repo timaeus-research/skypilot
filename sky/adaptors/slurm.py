@@ -153,16 +153,26 @@ class SlurmClient:
                 ssh_key,
                 ssh_proxy_command=ssh_proxy_command,
                 ssh_proxy_jump=ssh_proxy_jump,
+                force_control_master=True,
                 enable_interactive_auth=enable_interactive_auth,
                 disable_identities_only=not identities_only,
                 ssh_certificate_file=ssh_certificate_file,
             )
+            self._runner.warmup_control_master()
 
     def _run_slurm_cmd(self, cmd: str) -> Tuple[int, str, str]:
-        return self._runner.run(cmd,
-                                require_outputs=True,
-                                separate_stderr=True,
-                                stream_logs=False)
+        rc, stdout, stderr = self._runner.run(cmd,
+                                              require_outputs=True,
+                                              separate_stderr=True,
+                                              stream_logs=False)
+        if rc == 255:
+            # SSH connection failure — re-establish ControlMaster and retry.
+            self._runner.warmup_control_master()
+            rc, stdout, stderr = self._runner.run(cmd,
+                                                  require_outputs=True,
+                                                  separate_stderr=True,
+                                                  stream_logs=False)
+        return rc, stdout, stderr
 
     def cancel_jobs_by_name(self,
                             job_name: str,
