@@ -749,6 +749,14 @@ echo "[container-init] Packages installed in $((SECONDS - INIT_START))s"
                 # for run-time exec.
                 f'--env SLURM_PROCID '
                 f'--env SKYPILOT_NFS_HOME={remote_home_dir} '
+                # Set LD_LIBRARY_PATH so non-login shells (e.g.
+                # `bash -c` from `podman-hpc exec`) can find
+                # libcuda.so.1 (mounted at /usr/lib64 by --gpu) and
+                # CUDA toolkit libs. Login shells get the image's own
+                # value via /root/.profile. --env-merge would be ideal
+                # but podman's expander is buggy (${VAR:+...} always
+                # empty, ${VAR} leaves a CWD-searching trailing colon).
+                f'--env LD_LIBRARY_PATH=/usr/lib64:/usr/local/cuda/lib64 '
                 f'--name {shlex.quote(podman_container_name)} '
                 f'--replace '
                 f'{podman_mount_args} '
