@@ -265,6 +265,7 @@ def _sbatch_keep_alive_block(
     sky_cluster_home_dir: str,
     skypilot_runtime_dir: str,
     cluster_name_on_cloud: str,
+    num_nodes: int,
 ) -> str:
     """Build the block that keeps the sbatch job alive.
 
@@ -273,6 +274,12 @@ def _sbatch_keep_alive_block(
     the Skylet and Dropbear: processes started via srun steps get killed
     by cgroup cleanup, but processes started from the batch step survive
     for the lifetime of the job.
+
+    Dropbear runs on every node so workers are reachable via
+    `<cluster>-workerN` aliases. We launch it through a backgrounded
+    `srun --overlap` whose payload (`exec dropbear -F`) never returns —
+    the srun step therefore lives for the full job, keeping its cgroup
+    open and dropbear alive on every node.
     """
     if container_image is None:
         return 'sleep infinity'
@@ -290,18 +297,23 @@ def _sbatch_keep_alive_block(
         f'python -m sky.skylet.attempt_skylet')
     auth_keys_src = f'{sky_cluster_home_dir}/.ssh/authorized_keys'
     dropbear_port = slurm_utils.PODMAN_HPC_DROPBEAR_PORT
+    # `exec` makes dropbear PID 1 of the srun task so cgroup teardown
+    # signals it directly when sbatch exits.
     setup_and_dropbear_cmd = (
         f'mkdir -p /root/.ssh && '
         f'cp {auth_keys_src} /root/.ssh/authorized_keys 2>/dev/null; '
         f'chmod 700 /root/.ssh && chmod 600 /root/.ssh/authorized_keys && '
         f'DROPBEAR=$(command -v dropbear) && '
-        f'"$DROPBEAR" -F -s -R -p 127.0.0.1:{dropbear_port}')
+        f'exec "$DROPBEAR" -F -s -R -p 127.0.0.1:{dropbear_port}')
 
     return (f'while [ ! -f {signal_file} ]; do sleep 1; done\n'
             f'rm -f {signal_file}\n'
-            f'podman-hpc exec -d {shlex.quote(container_name)} '
-            f'bash -c {shlex.quote(setup_and_dropbear_cmd)}\n'
-            f'echo "[sbatch] Dropbear started on port {dropbear_port}"\n'
+            f'srun --overlap --quiet --nodes={num_nodes} '
+            f'--ntasks-per-node=1 '
+            f'podman-hpc exec {shlex.quote(container_name)} '
+            f'bash -c {shlex.quote(setup_and_dropbear_cmd)} &\n'
+            f'echo "[sbatch] Dropbear started on port {dropbear_port} '
+            f'across {num_nodes} node(s)"\n'
             f'bash -c {shlex.quote(skylet_cmd)} &\n'
             f'echo "[sbatch] Skylet started from batch step on host"\n'
             'wait')
@@ -993,7 +1005,7 @@ touch {sky_cluster_home_dir}/.hushlogin
 {f'touch {ready_signal}' if container_image is None else ''}
 {_sbatch_keep_alive_block(container_image, proctrack_type, container_runtime,
                           sky_cluster_home_dir, skypilot_runtime_dir,
-                          cluster_name_on_cloud)}
+                          cluster_name_on_cloud, num_nodes)}
 """
     # fmt: on
     # pylint: enable=line-too-long
