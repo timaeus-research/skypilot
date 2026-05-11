@@ -24,8 +24,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-    env:
-      IMAGE: ghcr.io/${{ github.repository_owner }}/skypilot
     steps:
       - name: Checkout repository at ${{ inputs.ref }}
         uses: actions/checkout@v4
@@ -47,18 +45,19 @@ jobs:
             PRIMARY_TAG="$SHA"
           fi
 
-          TAGS="${IMAGE}:${PRIMARY_TAG}"
-          # Always also tag with the full commit SHA for traceability.
-          TAGS="${TAGS},${IMAGE}:sha-${FULL_SHA}"
+          # Aliases created after the build via buildx imagetools (manifest-only,
+          # no layer re-upload). Avoids multi-tag push HEAD-403s on GHCR.
+          ALIASES="sha-${FULL_SHA}"
           if [ "${{ inputs.push_latest }}" = "true" ]; then
-            TAGS="${TAGS},${IMAGE}:latest"
+            ALIASES="${ALIASES} latest"
           fi
 
           echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
           echo "primary_tag=${PRIMARY_TAG}" >> "$GITHUB_OUTPUT"
-          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
-          echo "Tags to push:"
-          echo "${TAGS}" | tr ',' '\n'
+          echo "aliases=${ALIASES}" >> "$GITHUB_OUTPUT"
+          echo "Primary tag: ${IMAGE}:${PRIMARY_TAG}"
+          echo "Alias tags:"
+          for a in $ALIASES; do echo "  ${IMAGE}:${a}"; done
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -78,23 +77,34 @@ jobs:
           platforms: linux/arm64
           push: true
           provenance: false
-          tags: ${{ steps.tags.outputs.tags }}
+          tags: ${{ steps.tags.outputs.image }}:${{ steps.tags.outputs.primary_tag }}
           build-args: |
             INSTALL_FROM_SOURCE=true
           cache-from: type=gha,scope=arm64
           cache-to: type=gha,mode=max,scope=arm64
 
+      - name: Create alias tags
+        run: |
+          IMAGE="${{ steps.tags.outputs.image }}"
+          PRIMARY="${IMAGE}:${{ steps.tags.outputs.primary_tag }}"
+          for alias in ${{ steps.tags.outputs.aliases }}; do
+            echo "Aliasing ${IMAGE}:${alias} -> ${PRIMARY}"
+            docker buildx imagetools create -t "${IMAGE}:${alias}" "${PRIMARY}"
+          done
+
       - name: Summary
         run: |
+          IMAGE="${{ steps.tags.outputs.image }}"
           {
             echo "### Built ARM64 SkyPilot image"
             echo ""
             echo "- **Source ref:** \`${{ inputs.ref }}\`"
             echo "- **Commit:** \`$(git rev-parse HEAD)\`"
-            echo "- **Primary tag:** \`${{ steps.tags.outputs.image }}:${{ steps.tags.outputs.primary_tag }}\`"
+            echo "- **Primary tag:** \`${IMAGE}:${{ steps.tags.outputs.primary_tag }}\`"
             echo ""
             echo "All tags pushed:"
             echo '```'
-            echo "${{ steps.tags.outputs.tags }}" | tr ',' '\n'
+            echo "${IMAGE}:${{ steps.tags.outputs.primary_tag }}"
+            for a in ${{ steps.tags.outputs.aliases }}; do echo "${IMAGE}:${a}"; done
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
