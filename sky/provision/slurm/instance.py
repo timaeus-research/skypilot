@@ -33,30 +33,58 @@ logger = sky_logging.init_logger(__name__)
 PROVISION_SCRIPTS_DIRECTORY_NAME = '.sky_provision'
 
 
-def _podman_hpc_login_block(
-        num_nodes: int, docker_login_config: Optional[Dict[str, str]]) -> str:
-    """Build the shell snippet that authenticates podman-hpc against a
-    private registry across every compute node.
+def _prepare_container_image_on_login_node(
+    login_node_runner: 'command_runner.SSHCommandRunner',
+    container_image: str,
+    docker_login_config: Optional[Dict[str, str]],
+) -> None:
+    """Pull and migrate the container image to shared scratch from the
+    Slurm login node, before sbatch is submitted.
 
-    podman-hpc stores credentials in node-local state (typically
-    ``$XDG_RUNTIME_DIR/containers/auth.json``, which lives on a per-node
-    tmpfs). Running ``podman-hpc login`` only in the sbatch batch step
-    (head node) leaves worker nodes unauthenticated, and the subsequent
-    ``srun ... podman-hpc pull`` fails with "unable to retrieve auth
-    token" on every node except the head. The login must therefore fan
-    out via srun.
+    ``podman-hpc pull`` populates per-node local podman storage and
+    ``podman-hpc migrate`` then writes a squashfs file into shared
+    scratch that every compute node mounts read-only at run time. Once
+    that squashfs exists, ``podman-hpc run`` on any worker reads from
+    it directly — workers never need their own pull.
+
+    The migrate step must run on a single host. mksquashfs refuses to
+    overwrite files it cannot parse as valid squashfs, so two
+    concurrent migrates targeting the same content-addressed path in
+    shared scratch corrupt the file mid-write and poison every
+    subsequent launch (the next mksquashfs sees a non-superblock-having
+    file and aborts; future runs hit a broken squashfs forever). Doing
+    pull+migrate once from the login node sidesteps the race entirely
+    and lets podman-hpc's content-addressed dedup do its job: a valid
+    squashfs from a prior launch is reused as-is, so re-launches are
+    cheap.
     """
-    if not docker_login_config:
-        return ''
-    return (f'echo "[container] Logging in to '
-            f'{shlex.quote(docker_login_config["server"])}"\n'
-            f'srun --nodes={num_nodes} --ntasks-per-node=1 '
-            f'podman-hpc login '
-            f'--username '
-            f'{shlex.quote(docker_login_config["username"])} '
-            f'--password '
-            f'{shlex.quote(docker_login_config["password"])} '
-            f'{shlex.quote(docker_login_config["server"])}\n')
+    quoted_image = shlex.quote(container_image)
+
+    if docker_login_config:
+        server = docker_login_config['server']
+        username = docker_login_config['username']
+        password = docker_login_config['password']
+        logger.info(f'[container] Logging in to {server}')
+        login_cmd = (f'podman-hpc login '
+                     f'--username {shlex.quote(username)} '
+                     f'--password {shlex.quote(password)} '
+                     f'{shlex.quote(server)}')
+        rc = login_node_runner.run(login_cmd, stream_logs=True)
+        subprocess_utils.handle_returncode(
+            rc, login_cmd, f'podman-hpc login to {server!r} failed.')
+
+    logger.info(f'[container] Pulling image with podman-hpc: {container_image}')
+    pull_cmd = f'podman-hpc pull {quoted_image}'
+    rc = login_node_runner.run(pull_cmd, stream_logs=True)
+    subprocess_utils.handle_returncode(
+        rc, pull_cmd, f'podman-hpc pull {container_image!r} failed.')
+
+    logger.info(f'[container] Migrating image to shared scratch: '
+                f'{container_image}')
+    migrate_cmd = f'podman-hpc migrate {quoted_image}'
+    rc = login_node_runner.run(migrate_cmd, stream_logs=True)
+    subprocess_utils.handle_returncode(
+        rc, migrate_cmd, f'podman-hpc migrate {container_image!r} failed.')
 
 
 def _sbatch_log_path(base_dir: str, job_id: str) -> str:
@@ -654,6 +682,18 @@ def _create_virtual_instance(
             # GRES without GPU type: #SBATCH --gres=gpu:<count>
             gpu_directive = f'#SBATCH --gres=gpu:{accelerator_count}'
 
+    # Pull and migrate the container image now, from the login node,
+    # before we build or submit the sbatch script. This is single-writer
+    # by construction (one machine, one process), which avoids the
+    # concurrent-migrate race that corrupts the shared squashfs when the
+    # same image is migrated from multiple compute nodes at once.
+    if container_image is not None and container_runtime == 'podman-hpc':
+        _prepare_container_image_on_login_node(
+            login_node_runner,
+            container_image,
+            provider_config.get('docker_login_config'),
+        )
+
     # Build container initialization block if container image specified
     container_block = ''
     if container_image is not None:
@@ -744,25 +784,16 @@ echo "[container-init] Packages installed in $((SECONDS - INIT_START))s"
             f'touch {container_init_done_dir}/$SLURM_PROCID && sleep infinity')
 
         if container_runtime == 'podman-hpc':
-            # Podman-HPC: pull and migrate image, then start a
-            # persistent named container. Subsequent commands use
-            # 'podman-hpc exec' to run inside it.
+            # Podman-HPC: image was already pulled and migrated to shared
+            # scratch on the login node (see _prepare_container_image_on_
+            # login_node above). Workers consume the squashfs directly via
+            # the read-only image store; no per-node pull or migrate
+            # needed.
             podman_container_name = slurm_utils.podman_hpc_container_name(
                 cluster_name_on_cloud)
             podman_mount_args = ' '.join(f'-v {m}' for m in mount_paths)
-            # Login to private registry if credentials are provided.
-            docker_login_config = provider_config.get('docker_login_config')
-            login_block = _podman_hpc_login_block(num_nodes,
-                                                  docker_login_config)
             container_block = (
                 f'CONTAINER_START=$SECONDS\n'
-                f'{login_block}'
-                f'echo "[container] Pulling image with podman-hpc"\n'
-                f'srun --nodes={num_nodes} --ntasks-per-node=1 '
-                f'podman-hpc pull {shlex.quote(container_image)}\n'
-                f'echo "[container] Migrating image to squashfs"\n'
-                f'srun --nodes={num_nodes} --ntasks-per-node=1 '
-                f'podman-hpc migrate {shlex.quote(container_image)}\n'
                 f'srun --nodes={num_nodes} mkdir -p {host_ccache_dir}\n'
                 f'rm -rf {container_init_done_dir}\n'
                 f'mkdir -p {container_init_done_dir}\n'
