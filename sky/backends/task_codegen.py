@@ -1041,7 +1041,15 @@ class SlurmCodeGen(TaskCodeGen):
 
                     # --overlap as we have already secured allocation with the srun for the run section,
                     # and otherwise this srun would get blocked and deadlock.
-                    setup_flags = f'--overlap --nodes={self._setup_num_nodes}'
+                    # --network=no_vni: setup doesn't need high-speed
+                    # interconnect. On Cray Slingshot, an --overlap step
+                    # launched while an --exclusive parent step is holding
+                    # the allocation cannot allocate its own VNI and fails
+                    # with "Error configuring interconnect" before the task
+                    # runs. Skipping VNI allocation sidesteps the conflict.
+                    # The flag is parsed by the switch/hpe_slingshot plugin
+                    # and ignored by switch/none on non-Slingshot systems.
+                    setup_flags = f'--overlap --network=no_vni --nodes={self._setup_num_nodes}'
                     setup_srun, setup_cleanup = build_task_runner_cmd(
                         {self._setup_cmd!r}, setup_flags, {self._setup_log_dir!r}, {self._setup_envs!r},
                         is_setup=True

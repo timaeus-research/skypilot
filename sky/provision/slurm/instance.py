@@ -801,6 +801,16 @@ echo "[container-init] Packages installed in $((SECONDS - INIT_START))s"
                 f'rm -rf {container_init_done_dir}\n'
                 f'mkdir -p {container_init_done_dir}\n'
                 f'echo "[container] Initializing on all nodes"\n'
+                # NOTE: On Cray Slingshot, --overlap srun steps fail with
+                # "Error configuring interconnect" when an --exclusive
+                # sibling step is already holding the allocation (see
+                # SlurmCodeGen setup srun, which uses --network=no_vni for
+                # this reason). This srun runs at cluster provision time
+                # before any --exclusive step exists, so it works as-is. If
+                # we ever start launching --exclusive steps before/alongside
+                # this one, add --network=no_vni here too (same applies to
+                # the Dropbear srun below and _run_via_srun in
+                # command_runner.py).
                 f'srun --overlap --kill-on-bad-exit '
                 f'{"--label " if num_nodes > 1 else ""}--unbuffered '
                 f'--nodes={num_nodes} --ntasks-per-node=1 '
