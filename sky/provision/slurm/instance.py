@@ -17,6 +17,7 @@ from sky import skypilot_config
 from sky.adaptors import slurm
 from sky.provision import common
 from sky.provision import constants
+from sky.provision import logging as provision_logging
 from sky.provision.slurm import utils as slurm_utils
 from sky.skylet import constants as skylet_constants
 from sky.utils import command_runner
@@ -38,25 +39,20 @@ def _prepare_container_image_on_login_node(
     container_image: str,
     docker_login_config: Optional[Dict[str, str]],
 ) -> None:
-    """Pull and migrate the container image to shared scratch from the
-    Slurm login node, before sbatch is submitted.
+    """Pull the container image to shared scratch from the Slurm login
+    node, before sbatch is submitted.
 
-    ``podman-hpc pull`` populates per-node local podman storage and
-    ``podman-hpc migrate`` then writes a squashfs file into shared
-    scratch that every compute node mounts read-only at run time. Once
-    that squashfs exists, ``podman-hpc run`` on any worker reads from
-    it directly — workers never need their own pull.
+    ``podman-hpc pull`` downloads the image and automatically migrates
+    it to a squashfs file in shared scratch that every compute node
+    mounts read-only at run time. Workers never need their own pull.
+    Already-cached layers are skipped, so re-pulls of an unchanged
+    image only cost a registry manifest check.
 
-    The migrate step must run on a single host. mksquashfs refuses to
-    overwrite files it cannot parse as valid squashfs, so two
-    concurrent migrates targeting the same content-addressed path in
-    shared scratch corrupt the file mid-write and poison every
-    subsequent launch (the next mksquashfs sees a non-superblock-having
-    file and aborts; future runs hit a broken squashfs forever). Doing
-    pull+migrate once from the login node sidesteps the race entirely
-    and lets podman-hpc's content-addressed dedup do its job: a valid
-    squashfs from a prior launch is reused as-is, so re-launches are
-    cheap.
+    This must run on a single host. mksquashfs refuses to overwrite
+    files it cannot parse as valid squashfs, so two concurrent pulls
+    targeting the same content-addressed path in shared scratch corrupt
+    the file mid-write and poison every subsequent launch. Doing it
+    once from the login node sidesteps the race entirely.
     """
     quoted_image = shlex.quote(container_image)
 
@@ -69,22 +65,20 @@ def _prepare_container_image_on_login_node(
                      f'--username {shlex.quote(username)} '
                      f'--password {shlex.quote(password)} '
                      f'{shlex.quote(server)}')
-        rc = login_node_runner.run(login_cmd, stream_logs=True)
+        rc = login_node_runner.run(login_cmd,
+                                   log_path=str(
+                                       provision_logging.get_log_path()),
+                                   stream_logs=False)
         subprocess_utils.handle_returncode(
             rc, login_cmd, f'podman-hpc login to {server!r} failed.')
 
     logger.info(f'[container] Pulling image with podman-hpc: {container_image}')
     pull_cmd = f'podman-hpc pull {quoted_image}'
-    rc = login_node_runner.run(pull_cmd, stream_logs=True)
+    rc = login_node_runner.run(pull_cmd,
+                               log_path=str(provision_logging.get_log_path()),
+                               stream_logs=False)
     subprocess_utils.handle_returncode(
         rc, pull_cmd, f'podman-hpc pull {container_image!r} failed.')
-
-    logger.info(f'[container] Migrating image to shared scratch: '
-                f'{container_image}')
-    migrate_cmd = f'podman-hpc migrate {quoted_image}'
-    rc = login_node_runner.run(migrate_cmd, stream_logs=True)
-    subprocess_utils.handle_returncode(
-        rc, migrate_cmd, f'podman-hpc migrate {container_image!r} failed.')
 
 
 def _sbatch_log_path(base_dir: str, job_id: str) -> str:
