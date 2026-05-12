@@ -33,6 +33,32 @@ logger = sky_logging.init_logger(__name__)
 PROVISION_SCRIPTS_DIRECTORY_NAME = '.sky_provision'
 
 
+def _podman_hpc_login_block(
+        num_nodes: int, docker_login_config: Optional[Dict[str, str]]) -> str:
+    """Build the shell snippet that authenticates podman-hpc against a
+    private registry across every compute node.
+
+    podman-hpc stores credentials in node-local state (typically
+    ``$XDG_RUNTIME_DIR/containers/auth.json``, which lives on a per-node
+    tmpfs). Running ``podman-hpc login`` only in the sbatch batch step
+    (head node) leaves worker nodes unauthenticated, and the subsequent
+    ``srun ... podman-hpc pull`` fails with "unable to retrieve auth
+    token" on every node except the head. The login must therefore fan
+    out via srun.
+    """
+    if not docker_login_config:
+        return ''
+    return (f'echo "[container] Logging in to '
+            f'{shlex.quote(docker_login_config["server"])}"\n'
+            f'srun --nodes={num_nodes} --ntasks-per-node=1 '
+            f'podman-hpc login '
+            f'--username '
+            f'{shlex.quote(docker_login_config["username"])} '
+            f'--password '
+            f'{shlex.quote(docker_login_config["password"])} '
+            f'{shlex.quote(docker_login_config["server"])}\n')
+
+
 def _sbatch_log_path(base_dir: str, job_id: str) -> str:
     return f'{base_dir}/{PROVISION_SCRIPTS_DIRECTORY_NAME}/slurm-{job_id}.out'
 
@@ -726,17 +752,8 @@ echo "[container-init] Packages installed in $((SECONDS - INIT_START))s"
             podman_mount_args = ' '.join(f'-v {m}' for m in mount_paths)
             # Login to private registry if credentials are provided.
             docker_login_config = provider_config.get('docker_login_config')
-            login_block = ''
-            if docker_login_config:
-                login_block = (
-                    f'echo "[container] Logging in to '
-                    f'{shlex.quote(docker_login_config["server"])}"\n'
-                    f'podman-hpc login '
-                    f'--username '
-                    f'{shlex.quote(docker_login_config["username"])} '
-                    f'--password '
-                    f'{shlex.quote(docker_login_config["password"])} '
-                    f'{shlex.quote(docker_login_config["server"])}\n')
+            login_block = _podman_hpc_login_block(num_nodes,
+                                                  docker_login_config)
             container_block = (
                 f'CONTAINER_START=$SECONDS\n'
                 f'{login_block}'
