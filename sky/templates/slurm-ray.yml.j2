@@ -200,6 +200,7 @@ setup_commands:
           curl -sfL https://dropbear.nl/mirror/releases/dropbear-$DROPBEAR_VERSION.tar.bz2 -o /tmp/dropbear.tar.bz2
         tar xjf /tmp/dropbear.tar.bz2 && rm -f /tmp/dropbear.tar.bz2
         cd dropbear-$DROPBEAR_VERSION
+        echo '#define DROPBEAR_SVR_PASSWORD_AUTH 0' > localoptions.h
         ./configure --disable-zlib --disable-syslog --disable-wtmp --disable-lastlog >/dev/null
         BUILD_START=$SECONDS
         make CC="ccache gcc" -j$(nproc) PROGRAMS="dropbear" >/dev/null

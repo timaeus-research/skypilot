@@ -715,7 +715,6 @@ def _create_virtual_instance(
             # NFS — they live ephemerally under /root.
             mount_paths += [
                 f'{skypilot_runtime_dir}:/root',
-                f'{sky_cluster_home_dir}/sky_logs:/root/sky_logs',
             ]
         # When workdir differs from remote_home_dir (e.g. workdir is on
         # NFS at /home/ubuntu while $HOME is /home_local/ubuntu), mount
@@ -733,10 +732,14 @@ def _create_virtual_instance(
             # packages installed here are retained for exec calls.
             # Allow apt-get update to fail partially — some HTTPS
             # repos may be unreachable on HPC networks.
-            container_init_script = """\
+            container_init_script = f"""\
 set -e
 echo "[container-init] Starting..."
 INIT_START=$SECONDS
+# Symlink sky_logs into /root so logs land on NFS where the API
+# server can read them. A bind mount would fail here because the
+# squashfs overlay is read-only (runc can't mkdir the mountpoint).
+ln -sfn {sky_cluster_home_dir}/sky_logs /root/sky_logs
 # Skip apt-get if all required binaries are already in the image.
 if command -v rsync >/dev/null 2>&1 && \
    command -v curl >/dev/null 2>&1 && \
@@ -798,7 +801,7 @@ echo "[container-init] Packages installed in $((SECONDS - INIT_START))s"
                 f'rm -rf {container_init_done_dir}\n'
                 f'mkdir -p {container_init_done_dir}\n'
                 f'echo "[container] Initializing on all nodes"\n'
-                f'srun --overlap '
+                f'srun --overlap --kill-on-bad-exit '
                 f'{"--label " if num_nodes > 1 else ""}--unbuffered '
                 f'--nodes={num_nodes} --ntasks-per-node=1 '
                 f'podman-hpc run --gpu '
@@ -886,7 +889,7 @@ echo "[container-init] Packages installed in $((SECONDS - INIT_START))s"
                 f'on all nodes"\n'
                 f'rm -rf {container_init_done_dir}\n'
                 f'mkdir -p {container_init_done_dir}\n'
-                f'srun --overlap '
+                f'srun --overlap --kill-on-bad-exit '
                 f'{"--label " if num_nodes > 1 else ""}--unbuffered '
                 f'--nodes={num_nodes} --ntasks-per-node=1 '
                 f'--container-image={shlex.quote(container_image)} '
