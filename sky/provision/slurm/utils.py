@@ -606,15 +606,7 @@ def get_select_type_parameters(cluster: str) -> Optional[str]:
 
     ssh_config = get_slurm_ssh_config()
     ssh_config_dict = ssh_config.lookup(cluster)
-    client = slurm.SlurmClient(
-        ssh_config_dict['hostname'],
-        int(ssh_config_dict.get('port', 22)),
-        ssh_config_dict['user'],
-        get_identity_file(ssh_config_dict),
-        ssh_proxy_command=ssh_config_dict.get('proxycommand', None),
-        ssh_proxy_jump=ssh_config_dict.get('proxyjump', None),
-        identities_only=get_identities_only(ssh_config_dict),
-    )
+    client = make_slurm_client_from_config(ssh_config_dict, cluster)
     value = client.get_select_type_parameters()
 
     if value is not None:
