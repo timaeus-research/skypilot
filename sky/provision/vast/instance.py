@@ -71,7 +71,10 @@ def run_instances(region: str, cluster_name: str, cluster_name_on_cloud: str,
             logger.warning(f'Failed to read SSH public key from '
                            f'{ssh_public_key_path}: {e}')
 
-    docker_login_config = config.docker_config.get('docker_login_config')
+    # docker_login_config is emitted into provider: by vast-ray.yml.j2 (not
+    # under a top-level docker: block), because Vast hands us a running
+    # container — SkyPilot's DockerInitializer must not fire here.
+    docker_login_config = config.provider_config.get('docker_login_config')
     login_args = None
     image_name = config.node_config['ImageId']
     if docker_login_config:
