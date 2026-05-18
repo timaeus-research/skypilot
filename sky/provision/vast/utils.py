@@ -119,18 +119,23 @@ def launch(name: str,
     # `ports` is currently unused. Keep it in the signature for caller
     # compatibility and future use (port-forwarding is handled separately).
     del ports
-    cpu_ram = float(instance_type.split('-')[-1]) / 1024
-    gpu_name = instance_type.split('-')[1].replace('_', ' ')
+    cpu_ram = int(float(instance_type.split('-')[-1]) / 1024)
+    # Keep the underscore form (e.g. RTX_4090). vastai-sdk's
+    # preprocess_search_query() uses a pyparsing grammar that rejects quoted
+    # values and values containing spaces or dots; when it can't parse a
+    # token it silently drops the rest of the query, which would cause Vast
+    # to return arbitrary GPUs instead of the one we asked for.
+    gpu_name = instance_type.split('-')[1]
     num_gpus = int(instance_type.split('-')[0].replace('x', ''))
 
     query = [
         'chunked=true',
         'georegion=true',
-        f'geolocation="{region[-2:]}"',
+        f'geolocation={region[-2:]}',
         f'disk_space>={disk_size}',
         f'num_gpus={num_gpus}',
-        f'gpu_name="{gpu_name}"',
-        f'cpu_ram>="{cpu_ram}"',
+        f'gpu_name={gpu_name}',
+        f'cpu_ram>={cpu_ram}',
     ]
     if secure_only:
         query.append('datacenter=true')
