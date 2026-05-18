@@ -3,7 +3,7 @@
 from importlib import util as import_lib_util
 import os
 import typing
-from typing import Dict, Iterator, List, Optional, Tuple, Union
+from typing import Dict, FrozenSet, Iterator, List, Optional, Tuple, Union
 
 from sky import catalog
 from sky import clouds
@@ -98,7 +98,29 @@ class RunPod(clouds.Cloud):
                 assert r.zones is not None, r
                 r.set_zones([z for z in r.zones if z.name == zone])
             regions = [r for r in regions if r.zones]
+
+        # Filter to datacenters with real-time availability. Three-state:
+        #   None  -> no realtime info (CPU or transient failure): keep catalog
+        #   set() -> nothing available anywhere: return no regions
+        #   {dcs} -> intersect catalog zones with available dcs
+        available_dcs = cls._get_available_zones(instance_type)
+        if available_dcs is not None:
+            for r in regions:
+                if r.zones:
+                    r.set_zones([z for z in r.zones if z.name in available_dcs])
+            regions = [r for r in regions if r.zones]
+
         return regions
+
+    @classmethod
+    def _get_available_zones(cls,
+                             instance_type: str) -> Optional[FrozenSet[str]]:
+        """Real-time available datacenters for an instance type, or None."""
+        # Local import to avoid circular import; the provision package depends
+        # on this module via clouds/__init__.py registration.
+        # pylint: disable=import-outside-toplevel
+        from sky.provision.runpod import utils as provision_utils
+        return provision_utils.query_available_zones_for_instance(instance_type)
 
     @classmethod
     def get_vcpus_mem_from_instance_type(
@@ -119,6 +141,8 @@ class RunPod(clouds.Cloud):
         use_spot: bool = False,
     ) -> Iterator[Optional[List['clouds.Zone']]]:
         del num_nodes  # unused
+        # regions_with_offering already filters zones to those with real-time
+        # availability, so the same path works for both CPU and GPU.
         regions = cls.regions_with_offering(instance_type,
                                             accelerators,
                                             use_spot,
@@ -298,6 +322,19 @@ class RunPod(clouds.Cloud):
         if instance_list is None:
             return resources_utils.FeasibleResources([], fuzzy_candidate_list,
                                                      None)
+
+        # If the GPU exists in the catalog but no variant has real-time
+        # availability anywhere, return a clear hint rather than silently
+        # producing launchables that will all fail. None means the realtime
+        # query was inapplicable or transiently unavailable — treat that as
+        # "unknown" and let the catalog flow proceed.
+        availabilities = [self._get_available_zones(it) for it in instance_list]
+        if availabilities and all(a == frozenset() for a in availabilities):
+            acc_str = f'{acc}:{int(acc_count)}'
+            return resources_utils.FeasibleResources(
+                [], [], f'RunPod has no real-time availability for {acc_str}. '
+                'Try again later or use --retry-until-up.')
+
         return resources_utils.FeasibleResources(_make(instance_list),
                                                  fuzzy_candidate_list, None)
 

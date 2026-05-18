@@ -1,8 +1,9 @@
 """RunPod library wrapper for SkyPilot."""
 
 import base64
+import json
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 from sky import sky_logging
 from sky.adaptors import runpod
@@ -77,6 +78,82 @@ GPU_NAME_MAP = {
     'V100-32GB-SXM2': 'Tesla V100-SXM2-32GB',
     'V100-16GB-PCIe': 'Tesla V100-PCIE-16GB',
 }
+
+# Cache real-time availability for a short window so a single optimization /
+# launch pass does not fan out into one GraphQL request per candidate.
+_AVAILABILITY_CACHE_TTL_SECONDS = 15
+_availability_cache: Dict[str, Tuple[float, Optional[FrozenSet[str]]]] = {}
+
+
+def _query_available_zones(gpu_id: str, gpu_count: int,
+                           secure_cloud: bool) -> FrozenSet[str]:
+    """Query RunPod for datacenters with real-time availability."""
+    # RunPod GraphQL has no variables param in `run_graphql_query`; match the
+    # interpolation pattern used in sky/catalog/data_fetchers/fetch_runpod.py.
+    # GraphQL booleans must be lowercase; json.dumps quotes/escapes the gpu_id.
+    query = f"""
+    query {{
+      gpuTypes(input: {{ids: [{json.dumps(gpu_id)}]}}) {{
+        lowestPrice(input: {{
+          gpuCount: {gpu_count},
+          secureCloud: {str(secure_cloud).lower()}
+        }}) {{
+          gpuTypeDatacenters {{ dataCenterId }}
+        }}
+      }}
+    }}
+    """
+    result = runpod.runpod.api.graphql.run_graphql_query(query)
+    gpu_types = result.get('data', {}).get('gpuTypes') or []
+    if not gpu_types:
+        return frozenset()
+    lowest_price = gpu_types[0].get('lowestPrice') or {}
+    # RunPod communicates per-DC capacity by presence in the list: DCs without
+    # capacity for this (gpuCount, secureCloud) filter are omitted entirely.
+    # Trust that signal — being inclusive matches the goal of not over-pruning.
+    return frozenset(dc['dataCenterId']
+                     for dc in lowest_price.get('gpuTypeDatacenters', [])
+                     if dc.get('dataCenterId'))
+
+
+def query_available_zones_for_instance(
+        instance_type: str) -> Optional[FrozenSet[str]]:
+    """Real-time available datacenters for a RunPod instance type.
+
+    Returns:
+        None for CPU instances or when the query fails (so callers can fall
+        back to catalog-only behavior). Otherwise a frozenset of datacenter
+        IDs with real-time availability (possibly empty).
+    """
+    if instance_type.startswith('cpu'):
+        return None
+
+    now = time.time()
+    cached = _availability_cache.get(instance_type)
+    if cached is not None and now - cached[0] < _AVAILABILITY_CACHE_TTL_SECONDS:
+        return cached[1]
+
+    try:
+        parts = instance_type.split('_')
+        gpu_count = int(parts[0].replace('x', ''))
+        gpu_id = GPU_NAME_MAP[parts[1]]
+        secure_cloud = parts[2] == 'SECURE'
+        result: Optional[FrozenSet[str]] = _query_available_zones(
+            gpu_id, gpu_count, secure_cloud)
+    except (KeyError, IndexError, ValueError) as e:
+        # Unknown GPU id or malformed instance_type — skip realtime filtering.
+        logger.debug(f'RunPod availability lookup: cannot parse '
+                     f'{instance_type!r}: {e}')
+        result = None
+    except Exception as e:  # pylint: disable=broad-except
+        # Network / GraphQL / auth failure: degrade to catalog-only filtering
+        # rather than blocking the entire optimizer for RunPod.
+        logger.warning(f'RunPod availability query failed, falling back to '
+                       f'catalog: {common_utils.format_exception(e)}')
+        result = None
+
+    _availability_cache[instance_type] = (now, result)
+    return result
 
 
 def _construct_docker_login_template_name(cluster_name: str) -> str:
@@ -261,12 +338,14 @@ def _create_template_for_docker_login(
     container_registry_auth_name = f'{cluster_name}-registry-auth'
     container_template_name = _construct_docker_login_template_name(
         cluster_name)
-    # The `name` argument is only for display purpose and the registry server
-    # will be splitted from the docker image name (Tested with AWS ECR).
-    # Here we only need the username and password to create the registry auth.
+    # Compute the fully-qualified image name (e.g. ghcr.io/org/image:tag)
+    # before creating the template. Passing image_name=None caused Python to
+    # serialize None as the literal string "None" in the GraphQL mutation
+    # (imageName: "None"), which the RunPod API now rejects as invalid.
     # TODO(tian): Now we create a template and a registry auth for each cluster.
     # Consider create one for each server and reuse them. Challenges including
     # calculate the reference count and delete them when no longer needed.
+    formatted_image = login_config.format_image(image_name)
     create_auth_resp = runpod.runpod.create_container_registry_auth(
         name=container_registry_auth_name,
         username=login_config.username,
@@ -274,10 +353,9 @@ def _create_template_for_docker_login(
     )
     registry_auth_id = create_auth_resp['id']
     formatted_image = login_config.format_image(image_name)
-    # RunPod's saveTemplate validator rejects imageName="None" — the literal
-    # the runpod SDK serializes when image_name=None is passed. The template's
-    # imageName is metadata only (the actual pod launch uses its own image
-    # arg), so pass the formatted image to satisfy the validator.
+    # RunPod's saveTemplate validator rejects imageName="None" (the literal
+    # string the SDK serializes when image_name=None). The template's image
+    # name is metadata; the actual pod launch passes image_name separately.
     create_template_resp = runpod.runpod.create_template(
         name=container_template_name,
         image_name=formatted_image,

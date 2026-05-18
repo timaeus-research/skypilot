@@ -115,6 +115,10 @@ def launch(name: str,
          catalog/vast_catalog.py for the current construction
          of the type.
     """
+    # Vast.ai SDK v6+ no longer accepts port mappings via the env field, so
+    # `ports` is currently unused. Keep it in the signature for caller
+    # compatibility and future use (port-forwarding is handled separately).
+    del ports
     cpu_ram = float(instance_type.split('-')[-1]) / 1024
     gpu_name = instance_type.split('-')[1].replace('_', ' ')
     num_gpus = int(instance_type.split('-')[0].replace('x', ''))
@@ -138,9 +142,9 @@ def launch(name: str,
     # Remove None values to avoid overriding defaults
     launch_params = {k: v for k, v in launch_params.items() if v is not None}
 
-    # Required skypilot parameters
-    launch_params['direct'] = True
-    launch_params['ssh'] = True
+    # Required skypilot parameters.
+    # Note: 'id' and (for preemptible) 'price' are filled in later inside
+    # the search+buy lock, since instance_touse is computed there.
     # Use user's label if provided, otherwise use skypilot name
     if 'label' not in launch_params:
         launch_params['label'] = name
@@ -171,10 +175,12 @@ def launch(name: str,
             'Private docker registry requested but no login credentials '
             'were provided.')
 
-    # Handle price/bid_price - user can override
-    if 'price' in launch_params:
-        # Normalize to bid_price for SDK compatibility
-        launch_params['bid_price'] = launch_params.pop('price')
+    # Handle price/bid_price - user can override.
+    # Vast.ai SDK uses 'price' since SDK v6+; normalize bid_price for compat.
+    # The preemptible default from min_bid is set later inside the search+buy
+    # lock, since instance_touse is computed there.
+    if 'bid_price' in launch_params:
+        launch_params['price'] = launch_params.pop('bid_price')
 
     # Handle onstart_cmd - read from file if onstart path provided
     user_onstart_cmd = launch_params.pop('onstart_cmd', None)
@@ -195,7 +201,7 @@ def launch(name: str,
     # even when using a template
     skypilot_onstart = [
         'touch ~/.no_auto_tmux',
-        f'echo "{vast.vast().api_key_access}" > ~/.vast_api_key',
+        f'echo "{vast.vast().client.api_key}" > ~/.vast_api_key',
     ]
 
     # Inject SSH public key into authorized_keys if provided
@@ -216,16 +222,19 @@ def launch(name: str,
         skypilot_onstart.append(user_onstart_cmd)
     launch_params['onstart_cmd'] = ';'.join(skypilot_onstart)
 
-    # Handle env - merge port mappings and user env
-    # Always include __SOURCE=skypilot for instance tracking
+    # Handle env - Vast.ai SDK requires env as a dict, not a CLI-style string.
+    # Merge user-provided env (dict or legacy string) with skypilot metadata.
     user_env = launch_params.pop('env', None)
-    port_map = ' '.join([f'-p {p}:{p}' for p in ports]) if ports else ''
-    env_parts = ['-e __SOURCE=skypilot']
-    if port_map:
-        env_parts.append(port_map)
-    if user_env:
-        env_parts.append(user_env)
-    launch_params['env'] = ' '.join(env_parts).strip()
+    env_dict: Dict[str, str] = {'__SOURCE': 'skypilot'}
+    if user_env is not None:
+        if isinstance(user_env, dict):
+            env_dict.update(user_env)
+        elif isinstance(user_env, str):
+            # Parse legacy "-e KEY=VAL" style strings for backwards compat
+            import re  # pylint: disable=import-outside-toplevel
+            for match in re.finditer(r'-e\s+(\w+)=([^\s]*)', user_env):
+                env_dict[match.group(1)] = match.group(2)
+    launch_params['env'] = env_dict
 
     # Lock the search+buy critical section so concurrent workers cannot
     # purchase the same offer before it disappears from search results.
@@ -239,8 +248,8 @@ def launch(name: str,
 
         instance_touse = instance_list[0]
         launch_params['id'] = instance_touse['id']
-        if 'bid_price' not in launch_params and preemptible:
-            launch_params['bid_price'] = instance_touse.get('min_bid')
+        if 'price' not in launch_params and preemptible:
+            launch_params['price'] = instance_touse.get('min_bid')
 
         new_instance_contract = vast.vast().create_instance(**launch_params)
         # Give the Vast API time to remove the purchased offer from

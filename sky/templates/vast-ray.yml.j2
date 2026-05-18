@@ -16,6 +16,19 @@ provider:
   {%- if create_instance_kwargs %}
   create_instance_kwargs: {{create_instance_kwargs | tojson}}
   {%- endif %}
+  # Vast provisions a containerized instance directly; SkyPilot's
+  # DockerInitializer must NOT fire, so the login config lives under
+  # provider (read in sky/provision/vast/instance.py) rather than under a
+  # top-level docker: block. Mirrors the RunPod template's approach.
+  {%- if docker_login_config is not none %}
+  docker_login_config:
+    username: |-
+      {{docker_login_config.username}}
+    password: |-
+      {{docker_login_config.password | indent(6) }}
+    server: |-
+      {{docker_login_config.server}}
+  {%- endif %}
 
 auth:
   ssh_user: root
