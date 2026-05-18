@@ -204,9 +204,19 @@ def launch(name: str,
     # Build onstart command - always prepend skypilot requirements
     # These commands are critical for SkyPilot operation and must always run,
     # even when using a template
+    # vastai-sdk moved the API key attribute between releases: 0.x exposes
+    # it as `.api_key` on the VastAI instance, while 1.x exposes it as
+    # `.client.api_key`. Read from whichever shape this environment has so
+    # the same code works against both the version pinned in the docker
+    # image (currently 0.2.5, held back by transitive dep conflicts in 1.x)
+    # and the version a dev's local venv may resolve.
+    vast_sdk = vast.vast()
+    vast_api_key = getattr(vast_sdk, 'api_key', None)
+    if vast_api_key is None:
+        vast_api_key = vast_sdk.client.api_key
     skypilot_onstart = [
         'touch ~/.no_auto_tmux',
-        f'echo "{vast.vast().client.api_key}" > ~/.vast_api_key',
+        f'echo "{vast_api_key}" > ~/.vast_api_key',
     ]
 
     # Inject SSH public key into authorized_keys if provided
