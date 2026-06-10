@@ -57,8 +57,9 @@ const DEFAULT_FIELDS = [
   'pool_hash',
   'details',
   'failure_reason',
-  'user_yaml',
-  'entrypoint',
+  // NOTE: user_yaml/entrypoint are intentionally NOT requested for the list
+  // view (they are heavy and unused by the table). The job detail view fetches
+  // them on demand via useSingleManagedJob(allFields: true).
   'is_job_group',
   'execution',
   'is_primary_in_job_group',
@@ -126,6 +127,8 @@ export async function getManagedJobs(options = {}) {
       page,
       limit,
       statuses,
+      sortBy,
+      sortOrder,
       fields,
       jobIDs,
     } = options;
@@ -142,6 +145,10 @@ export async function getManagedJobs(options = {}) {
     if (page !== undefined) body.page = page;
     if (limit !== undefined) body.limit = limit;
     if (statuses !== undefined && statuses.length > 0) body.statuses = statuses;
+    // Forward sort to the server so pagination sorts the full result set, not
+    // just the current page.
+    if (sortBy !== undefined) body.sort_by = sortBy;
+    if (sortOrder !== undefined) body.sort_order = sortOrder;
     // Support both jobIdMatch (from filter UI) and jobIDs (direct usage)
     const resolvedJobIDs = jobIdMatch ? [jobIdMatch] : jobIDs;
     if (resolvedJobIDs !== undefined && resolvedJobIDs.length > 0)

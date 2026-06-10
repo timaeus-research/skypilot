@@ -3001,6 +3001,28 @@ def _update_cluster_status(
             include_user_info=include_user_info,
             summary_response=summary_response)
 
+    if to_terminate:
+        # [leak-audit] Diagnostic only (no behavior change): we are about to
+        # remove this cluster's record because the cloud reported zero nodes.
+        # If instances are later found still alive on the cloud, this is the
+        # likely leak site -- an empty/transient listing treated as
+        # "terminated". The age-since-launch tells us whether this is the
+        # read-after-write race on a just-created cluster (issue #4431). See
+        # the RunPod pool-teardown leak incident.
+        launched_at = record.get('launched_at')
+        age_str = (f'{time.time() - launched_at:.0f}s since launch'
+                   if launched_at else 'launch time unknown')
+        prev = record.get('status')
+        prev_status = getattr(prev, 'value', prev)
+        logger.warning(
+            f'[leak-audit] Removing record for cluster {cluster_name!r}: '
+            f'cloud reported zero nodes '
+            f'(cloud={launched_resources.cloud}, '
+            f'name_on_cloud={handle.cluster_name_on_cloud}, '
+            f'nodes={handle.launched_nodes}, prev_status={prev_status}, '
+            f'{age_str}). If instances are later found alive, this is the '
+            f'likely leak site (empty listing treated as terminated).')
+
     verb = 'terminated' if to_terminate else 'stopped'
     backend = backends.CloudVmRayBackend()
     global_user_state.add_cluster_event(
