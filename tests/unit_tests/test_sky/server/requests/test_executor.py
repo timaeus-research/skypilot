@@ -645,6 +645,62 @@ async def test_request_worker_retry_execution_retryable_error(
     )
 
 
+@pytest.mark.asyncio
+async def test_retry_does_not_resurrect_cancelled_request(
+        isolated_database, monkeypatch):
+    """A request cancelled while the retry branch sleeps must not be resurrected.
+
+    Regression for the zombie-launch race: the worker is mid-retry (sleeping)
+    when the user cancels the request; handle_task_result must NOT reset the
+    terminal request back to PENDING nor re-queue it.
+    """
+    request_id = 'test-retry-cancelled'
+    request = requests_lib.Request(
+        request_id=request_id,
+        name='test-request',
+        entrypoint=_dummy_entrypoint_for_retry_test,
+        request_body=payloads.RequestBody(),
+        status=requests_lib.RequestStatus.RUNNING,
+        created_at=time.time(),
+        user_id='test-user',
+    )
+    await requests_lib.create_if_not_exists_async(request)
+    # Cancel it (RUNNING -> CANCELLED) before the retry branch runs, simulating a
+    # cancel that lands while the worker is sleeping in retry_wait_seconds.
+    await requests_lib.set_request_cancelled_async(request_id)
+
+    queue_items = []
+
+    class MockRequestQueue:
+
+        def put(self, item):
+            queue_items.append(item)
+
+    monkeypatch.setattr(executor, '_get_queue',
+                        lambda schedule_type: MockRequestQueue())
+    monkeypatch.setattr('time.sleep', lambda seconds: None)
+
+    worker = executor.RequestWorker(
+        schedule_type=requests_lib.ScheduleType.LONG,
+        config=server_config.WorkerConfig(garanteed_parallelism=1,
+                                          burstable_parallelism=0,
+                                          num_db_connections_per_worker=0))
+
+    fut = concurrent.futures.Future()
+    fut.set_exception(
+        exceptions.ExecutionRetryableError('retryable',
+                                           hint='retry',
+                                           retry_wait_seconds=30))
+    worker.handle_task_result(fut, (request_id, False, True))
+
+    # Not re-queued, and status preserved as CANCELLED (not reset to PENDING).
+    assert queue_items == [], f'cancelled request was re-queued: {queue_items}'
+    updated = requests_lib.get_request(request_id, fields=['status'])
+    assert updated is not None
+    assert updated.status == requests_lib.RequestStatus.CANCELLED, (
+        f'expected CANCELLED, got {updated.status}')
+
+
 def test_resolve_blob_valid(tmp_path, monkeypatch):
     """Test that resolve_blob_dir returns the shared extraction dir."""
     blob_id = 'a' * 64
