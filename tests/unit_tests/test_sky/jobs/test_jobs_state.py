@@ -7,9 +7,11 @@ from unittest import mock
 
 import filelock
 import pytest
+import sqlalchemy
 from sqlalchemy import create_engine
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from sky.jobs import scheduler
 from sky.jobs import state
 from sky.skylet import constants
 
@@ -713,3 +715,260 @@ class TestGetManagedJobsWithFilters:
         # All jobs have workspaces starting with 'ws'
         assert len(jobs) == 5
         assert total == 5
+
+
+class TestPoolCapacityAdmissionGate:
+    """Tests for the pool-capacity admission gate.
+
+    Covers `get_distinct_waiting_pools`, the `excluded_pools` parameter of
+    `get_waiting_job_async`, and `scheduler.get_pools_at_capacity`.
+    """
+
+    _PID = 12345
+    _PID_STARTED_AT = 1700000000.0
+
+    def _make_waiting_job(self,
+                          pool,
+                          priority: int = 100,
+                          is_batch: bool = False) -> int:
+        """Create a job in WAITING state, optionally in a pool."""
+        job_id = state.set_job_info_without_job_id(
+            name=f'job-{pool}',
+            workspace='ws1',
+            entrypoint='ep',
+            pool=pool,
+            pool_hash='hash' if pool is not None else None,
+            user_hash='user1',
+            is_batch=is_batch)
+        state.set_pending(job_id, 0, 'task0', '{}', '{}')
+        state.scheduler_set_waiting([job_id], '/tmp/dag.yaml', '/tmp/user.yaml',
+                                    '/tmp/env', None, priority)
+        return job_id
+
+    async def _claim(self, excluded_pools=None):
+        return await state.get_waiting_job_async(
+            pid=self._PID,
+            pid_started_at=self._PID_STARTED_AT,
+            excluded_pools=excluded_pools)
+
+    def test_get_distinct_waiting_pools(self, _mock_managed_jobs_db_conn):
+        """Only pools with WAITING jobs are returned; NULL pools ignored."""
+        assert state.get_distinct_waiting_pools() == set()
+        self._make_waiting_job('poolA')
+        self._make_waiting_job('poolA')
+        self._make_waiting_job('poolB')
+        self._make_waiting_job(None)
+        assert state.get_distinct_waiting_pools() == {'poolA', 'poolB'}
+
+    @pytest.mark.asyncio
+    async def test_launching_pool_not_in_waiting_pools(
+            self, _mock_managed_jobs_db_conn):
+        """A pool whose only job is LAUNCHING has no WAITING jobs."""
+        job_id = self._make_waiting_job('poolA')
+        await state.scheduler_set_launching_async(job_id)
+        assert state.get_distinct_waiting_pools() == set()
+
+    @pytest.mark.asyncio
+    async def test_null_pool_job_not_starved(self, _mock_managed_jobs_db_conn):
+        """A full pool must not block non-pool (pool IS NULL) jobs."""
+        self._make_waiting_job('poolA', priority=200)
+        non_pool_job = self._make_waiting_job(None, priority=100)
+
+        claimed = await self._claim(excluded_pools={'poolA'})
+        assert claimed is not None
+        assert claimed['job_id'] == non_pool_job
+        assert claimed['pool'] is None
+
+    @pytest.mark.asyncio
+    async def test_other_pool_not_starved(self, _mock_managed_jobs_db_conn):
+        """A full pool must not block jobs in other pools."""
+        self._make_waiting_job('poolA', priority=200)
+        pool_b_job = self._make_waiting_job('poolB', priority=100)
+
+        claimed = await self._claim(excluded_pools={'poolA'})
+        assert claimed is not None
+        assert claimed['job_id'] == pool_b_job
+        assert claimed['pool'] == 'poolB'
+
+    @pytest.mark.asyncio
+    async def test_excluded_pool_jobs_held_waiting(self,
+                                                   _mock_managed_jobs_db_conn):
+        """Jobs in an excluded pool are not claimed and stay WAITING."""
+        job_id = self._make_waiting_job('poolA')
+
+        claimed = await self._claim(excluded_pools={'poolA'})
+        assert claimed is None
+        assert (state.get_job_schedule_state(job_id) ==
+                state.ManagedJobScheduleState.WAITING)
+
+    @pytest.mark.asyncio
+    async def test_no_exclusion_admits(self, _mock_managed_jobs_db_conn):
+        """With no excluded pools, pool jobs are claimed as before."""
+        job_id = self._make_waiting_job('poolA')
+
+        for excluded in (None, set()):
+            claimed = await self._claim(excluded_pools=excluded)
+            if claimed is not None:
+                break
+        assert claimed is not None
+        assert claimed['job_id'] == job_id
+        assert (state.get_job_schedule_state(job_id) ==
+                state.ManagedJobScheduleState.LAUNCHING)
+
+    @pytest.mark.asyncio
+    async def test_empty_exclusion_set_admits(self, _mock_managed_jobs_db_conn):
+        """excluded_pools=set() behaves identically to None."""
+        job_id = self._make_waiting_job('poolA')
+
+        claimed = await self._claim(excluded_pools=set())
+        assert claimed is not None
+        assert claimed['job_id'] == job_id
+
+    @pytest.mark.asyncio
+    async def test_batch_gate_independent_of_capacity_gate(
+            self, _mock_managed_jobs_db_conn):
+        """The capacity exclusion and the batch gate are independent ANDs."""
+        # A WAITING batch job in poolA; poolA has no active batch job, so
+        # the batch gate alone would admit it.
+        batch_job = self._make_waiting_job('poolA', is_batch=True)
+
+        # Capacity gate holds it.
+        assert await self._claim(excluded_pools={'poolA'}) is None
+
+        # Without the capacity exclusion, the batch gate admits it.
+        claimed = await self._claim(excluded_pools=None)
+        assert claimed is not None
+        assert claimed['job_id'] == batch_job
+
+    @pytest.mark.asyncio
+    async def test_batch_gate_still_blocks_in_unexcluded_pool(
+            self, _mock_managed_jobs_db_conn):
+        """Existing busy-batch-pool gate keeps working alongside exclusion."""
+        # poolB already has an active (LAUNCHING) batch job.
+        active_batch = self._make_waiting_job('poolB',
+                                              priority=300,
+                                              is_batch=True)
+        await state.scheduler_set_launching_async(active_batch)
+        # Another batch job WAITING in poolB: blocked by the batch gate even
+        # though poolB is not capacity-excluded.
+        self._make_waiting_job('poolB', priority=200, is_batch=True)
+
+        assert await self._claim(excluded_pools={'poolA'}) is None
+
+    @pytest.mark.asyncio
+    async def test_alive_waiting_job_unaffected(self,
+                                                _mock_managed_jobs_db_conn):
+        """Recovery path (ALIVE_WAITING) is not touched by the gate: the
+        SELECT only ever picks WAITING jobs."""
+        engine = _mock_managed_jobs_db_conn
+        job_id = self._make_waiting_job('poolA')
+        with engine.connect() as conn:
+            conn.execute(
+                sqlalchemy.update(state.job_info_table).where(
+                    state.job_info_table.c.spot_job_id == job_id).values(
+                        schedule_state=state.ManagedJobScheduleState.
+                        ALIVE_WAITING.value))
+            conn.commit()
+
+        assert await self._claim(excluded_pools=None) is None
+        assert await self._claim(excluded_pools={'poolA'}) is None
+        assert (state.get_job_schedule_state(job_id) ==
+                state.ManagedJobScheduleState.ALIVE_WAITING)
+
+
+class TestGetPoolsAtCapacity:
+    """Tests for scheduler.get_pools_at_capacity."""
+
+    _PID = 12345
+    _PID_STARTED_AT = 1700000000.0
+
+    def _make_waiting_job(self, pool, priority: int = 100) -> int:
+        job_id = state.set_job_info_without_job_id(name=f'job-{pool}',
+                                                   workspace='ws1',
+                                                   entrypoint='ep',
+                                                   pool=pool,
+                                                   pool_hash='hash',
+                                                   user_hash='user1')
+        state.set_pending(job_id, 0, 'task0', '{}', '{}')
+        state.scheduler_set_waiting([job_id], '/tmp/dag.yaml', '/tmp/user.yaml',
+                                    '/tmp/env', None, priority)
+        return job_id
+
+    @pytest.mark.asyncio
+    async def test_boundary(self, _mock_managed_jobs_db_conn):
+        """Pool is full iff alive_jobs >= ready replicas."""
+        # Two alive (LAUNCHING) jobs in poolA.
+        for _ in range(2):
+            job_id = self._make_waiting_job('poolA')
+            await state.scheduler_set_launching_async(job_id)
+        assert state.get_num_alive_jobs('poolA') == 2
+
+        # alive == N: full.
+        with mock.patch.object(scheduler.serve_utils,
+                               'get_ready_replicas',
+                               return_value=[mock.Mock(),
+                                             mock.Mock()]):
+            assert scheduler.get_pools_at_capacity({'poolA'}) == {'poolA'}
+
+        # alive == N - 1: not full.
+        with mock.patch.object(
+                scheduler.serve_utils,
+                'get_ready_replicas',
+                return_value=[mock.Mock(),
+                              mock.Mock(),
+                              mock.Mock()]):
+            assert scheduler.get_pools_at_capacity({'poolA'}) == set()
+
+    def test_zero_ready_replicas_always_full(self, _mock_managed_jobs_db_conn):
+        """With no READY replicas, a pool is full even with 0 alive jobs."""
+        assert state.get_num_alive_jobs('poolA') == 0
+        with mock.patch.object(scheduler.serve_utils,
+                               'get_ready_replicas',
+                               return_value=[]):
+            assert scheduler.get_pools_at_capacity({'poolA'}) == {'poolA'}
+
+    @pytest.mark.asyncio
+    async def test_reevaluation_after_job_done(self,
+                                               _mock_managed_jobs_db_conn):
+        """When an alive pool job finishes, held WAITING jobs become
+        claimable (no permanent exclusion)."""
+        job1 = self._make_waiting_job('poolA', priority=200)
+        job2 = self._make_waiting_job('poolA', priority=100)
+
+        async def claim(excluded_pools):
+            return await state.get_waiting_job_async(
+                pid=self._PID,
+                pid_started_at=self._PID_STARTED_AT,
+                excluded_pools=excluded_pools)
+
+        with mock.patch.object(scheduler.serve_utils,
+                               'get_ready_replicas',
+                               return_value=[mock.Mock()]):
+            # One ready worker, nothing alive: pool not full; claim job1.
+            assert scheduler.get_pools_at_capacity({'poolA'}) == set()
+            claimed = await claim(set())
+            assert claimed is not None and claimed['job_id'] == job1
+
+            # job1 is LAUNCHING: pool is now full; job2 is held.
+            full = scheduler.get_pools_at_capacity({'poolA'})
+            assert full == {'poolA'}
+            assert await claim(full) is None
+            assert (state.get_job_schedule_state(job2) ==
+                    state.ManagedJobScheduleState.WAITING)
+
+            # job1 finishes: pool frees up; job2 becomes claimable.
+            state.scheduler_set_done(job1)
+            full = scheduler.get_pools_at_capacity({'poolA'})
+            assert full == set()
+            claimed = await claim(full)
+            assert claimed is not None and claimed['job_id'] == job2
+
+    def test_error_propagates_to_caller(self, _mock_managed_jobs_db_conn):
+        """get_pools_at_capacity does not swallow serve errors; the
+        controller's fail-open try/except is the protection layer."""
+        self._make_waiting_job('poolA')
+        with mock.patch.object(scheduler.serve_utils,
+                               'get_ready_replicas',
+                               side_effect=RuntimeError('serve db down')):
+            with pytest.raises(RuntimeError):
+                scheduler.get_pools_at_capacity({'poolA'})
