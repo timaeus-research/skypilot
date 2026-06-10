@@ -722,34 +722,34 @@ export function ManagedJobsTable({
   // Fetch on pagination (page) changes without status request
   // Skip on initial fetch (page defaults to 1)
   React.useEffect(() => {
-    if (!isInitialFetch.current && preloadingComplete) {
+    if (!isInitialFetch.current) {
       fetchData({ includeStatus: false });
     }
-  }, [currentPage, fetchData, preloadingComplete]);
+  }, [currentPage, fetchData]);
 
   // Fetch on filters or page size changes with status request
   // Skip on initial fetch (filters default to [] and pageSize to 10)
   React.useEffect(() => {
-    if (!isInitialFetch.current && preloadingComplete) {
+    if (!isInitialFetch.current) {
       fetchData({ includeStatus: true });
     }
-  }, [filters, pageSize, fetchData, preloadingComplete]);
+  }, [filters, pageSize, fetchData]);
 
   // Fetch on status filter changes (activeTab, selectedStatuses, showAllMode)
   // Skip on initial fetch (these have default values)
   React.useEffect(() => {
-    if (!isInitialFetch.current && preloadingComplete) {
+    if (!isInitialFetch.current) {
       fetchData({ includeStatus: true });
     }
-  }, [activeTab, selectedStatuses, showAllMode, fetchData, preloadingComplete]);
+  }, [activeTab, selectedStatuses, showAllMode, fetchData]);
 
   // Fetch on sort config changes for server-side sorting
   // Skip on initial fetch (sortConfig has default value)
   React.useEffect(() => {
-    if (!isInitialFetch.current && preloadingComplete) {
+    if (!isInitialFetch.current) {
       fetchData({ includeStatus: false });
     }
-  }, [sortConfig, fetchData, preloadingComplete]);
+  }, [sortConfig, fetchData]);
 
   // Use faster refresh when there are running batch jobs with incomplete progress
   const hasRunningBatches = React.useMemo(() => {
