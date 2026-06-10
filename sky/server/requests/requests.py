@@ -941,6 +941,11 @@ def set_request_failed(request_id: str, e: BaseException) -> None:
     set_exception_stacktrace(e)
     with update_request(request_id) as request_task:
         assert request_task is not None, request_id
+        # Do not overwrite a terminal status (e.g. a request the user already
+        # cancelled, or one that already succeeded). Mirrors the guard in
+        # set_request_cancelled_async.
+        if request_task.status > RequestStatus.RUNNING:
+            return
         request_task.status = RequestStatus.FAILED
         request_task.finished_at = time.time()
         request_task.set_error(e)
@@ -954,6 +959,11 @@ async def set_request_failed_async(request_id: str, e: BaseException) -> None:
     storage = request_storage.get_request_backend()
     async with storage.update_request_async(request_id) as request_task:
         assert request_task is not None, request_id
+        # Do not overwrite a terminal status (e.g. a request the user already
+        # cancelled, or one that already succeeded). Mirrors the guard in
+        # set_request_cancelled_async.
+        if request_task.status > RequestStatus.RUNNING:
+            return
         request_task.status = RequestStatus.FAILED
         request_task.finished_at = time.time()
         request_task.set_error(e)
@@ -1251,6 +1261,11 @@ class SqliteRequestBackend(request_storage.RequestBackend):
         async with filelock.AsyncFileLock(request_lock_path(request_id)):
             request = await _get_request_no_lock_async(request_id)
             if request is not None:
+                # Never resurrect a terminal request (e.g. one cancelled while a
+                # coroutine was starting up) back to a non-terminal status.
+                if (request.status > RequestStatus.RUNNING and
+                        status not in RequestStatus.finished_status()):
+                    return
                 request.status = status
                 await _add_or_update_request_no_lock_async(request)
 

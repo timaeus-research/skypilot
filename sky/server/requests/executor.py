@@ -220,7 +220,10 @@ class RequestWorker:
             request = api_requests.get_request(request_id,
                                                fields=['status', 'created_at'])
             assert request is not None, f'Request with ID {request_id} is None'
-            if request.status == api_requests.RequestStatus.CANCELLED:
+            if request.status > api_requests.RequestStatus.RUNNING:
+                # Request reached a terminal status (cancelled/failed/succeeded)
+                # before we could submit it -- e.g. cancelled while queued, or a
+                # stale re-queued element. Do not (re-)execute it.
                 return
             if metrics_utils.METRICS_ENABLED:
                 metrics_utils.SKY_APISERVER_QUEUE_WAIT_SECONDS.labels(
@@ -281,13 +284,28 @@ class RequestWorker:
             # Reset the request status to PENDING so it can be picked up again.
             # Assume retryable since the error is ExecutionRetryableError.
             request_id, _, _ = request_element
+            requeue = False
             with api_requests.update_request(request_id) as request_task:
                 assert request_task is not None, request_id
-                request_task.status = api_requests.RequestStatus.PENDING
-            # Reschedule the request.
-            queue = _get_queue(self.schedule_type)
-            queue.put(request_element)
-            logger.info(f'Rescheduled request {request_id} for retry')
+                # The request may have reached a terminal status (e.g. the user
+                # cancelled it) while we were sleeping above. Do not resurrect a
+                # terminal request back to PENDING. The status check and the
+                # re-queue decision must both happen inside this lock to be
+                # race-safe against set_request_cancelled_async, which holds the
+                # same per-request lock. (The guard lives here rather than in
+                # the generic update_request because that context manager is
+                # also used for legitimate PENDING->RUNNING transitions.)
+                if request_task.status > api_requests.RequestStatus.RUNNING:
+                    logger.info(f'Request {request_id} is already '
+                                f'{request_task.status.value}; skipping retry')
+                else:
+                    request_task.status = api_requests.RequestStatus.PENDING
+                    requeue = True
+            if requeue:
+                # Reschedule the request.
+                queue = _get_queue(self.schedule_type)
+                queue.put(request_element)
+                logger.info(f'Rescheduled request {request_id} for retry')
         finally:
             # Increment the free executor count when a request finishes
             if metrics_utils.METRICS_ENABLED:
