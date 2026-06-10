@@ -107,25 +107,6 @@ class JobsCacheManager {
   }
 
   /**
-   * Group tasks by job_id and return unique job IDs in order
-   */
-  _groupTasksByJob(tasks) {
-    const jobMap = new Map();
-    const jobOrder = [];
-
-    for (const task of tasks) {
-      const jobId = task.id;
-      if (!jobMap.has(jobId)) {
-        jobMap.set(jobId, []);
-        jobOrder.push(jobId);
-      }
-      jobMap.get(jobId).push(task);
-    }
-
-    return { jobMap, jobOrder };
-  }
-
-  /**
    * Default path: Fetch a single page immediately for fast UI response
    * This fetches only the requested page, not the full dataset
    */
@@ -141,12 +122,16 @@ class JobsCacheManager {
 
     console.log('[JobsCacheManager] Default path: fetching single page', page);
 
-    // Fetch the specific page using getManagedJobs with pagination params
+    // Fetch the specific page using getManagedJobs with pagination params.
+    // Forward sortBy/sortOrder so the server sorts the full result set before
+    // paginating (otherwise sort would only apply within the current page).
     const pageResponse = await dashboardCache.get(getManagedJobs, [
       {
         ...filterOptions,
         page,
         limit,
+        sortBy,
+        sortOrder,
       },
     ]);
 
@@ -201,81 +186,6 @@ class JobsCacheManager {
       fromCache: false,
       cacheStatus: 'default_path_single_page',
     };
-  }
-
-  /**
-   * Default path background prefetch: Fetch ALL jobs and populate cache for all pages
-   * This is called in the background after the initial page load
-   */
-  async _loadFullDatasetAndCacheAllPages(options) {
-    const {
-      page = 1,
-      limit = 10,
-      sortBy,
-      sortOrder,
-      ...filterOptions
-    } = options;
-    const filterKey = this._generateFilterKey(filterOptions);
-
-    console.log('[JobsCacheManager] Background: fetching full dataset');
-
-    // Fetch all jobs without pagination
-    const fullDataResponse = await dashboardCache.get(getManagedJobs, [
-      filterOptions,
-    ]);
-
-    if (fullDataResponse.__skipCache || fullDataResponse.controllerStopped) {
-      return;
-    }
-
-    const allJobs = fullDataResponse.jobs || [];
-    const { jobMap, jobOrder } = this._groupTasksByJob(allJobs);
-    const totalJobs = jobOrder.length;
-
-    // Store the full dataset for future page calculations
-    this.fullDataCache.set(filterKey, {
-      jobs: allJobs,
-      jobMap,
-      jobOrder,
-      totalJobs,
-      totalNoFilter: fullDataResponse.totalNoFilter || totalJobs,
-      statusCounts: fullDataResponse.statusCounts || {},
-      timestamp: Date.now(),
-    });
-
-    // Calculate and cache all pages
-    const totalPages = Math.ceil(totalJobs / limit) || 1;
-    for (let p = 1; p <= totalPages; p++) {
-      const startIdx = (p - 1) * limit;
-      const endIdx = startIdx + limit;
-      const pageJobIds = jobOrder.slice(startIdx, endIdx);
-      const pageJobs = [];
-      for (const jobId of pageJobIds) {
-        pageJobs.push(...jobMap.get(jobId));
-      }
-
-      const pageCacheKey = this._generateCacheKey({
-        ...filterOptions,
-        page: p,
-        limit,
-        sortBy,
-        sortOrder,
-      });
-
-      this.pageCache.set(pageCacheKey, {
-        jobs: pageJobs,
-        total: totalJobs,
-        totalNoFilter: fullDataResponse.totalNoFilter || totalJobs,
-        totalPages,
-        hasNext: p < totalPages,
-        hasPrev: p > 1,
-        controllerStopped: false,
-        statusCounts: fullDataResponse.statusCounts || {},
-        timestamp: Date.now(),
-      });
-    }
-
-    console.log('[JobsCacheManager] Background: cached', totalPages, 'pages');
   }
 
   /**
@@ -402,7 +312,6 @@ class JobsCacheManager {
   async getPaginatedJobs(options = {}) {
     const { page = 1, limit = 10 } = options;
     const cacheKey = this._generateCacheKey(options);
-    const filterKey = this._generateFilterKey(options);
 
     console.log('[JobsCacheManager] getPaginatedJobs called:', {
       page,
@@ -449,17 +358,11 @@ class JobsCacheManager {
       this.pendingRequests.set(cacheKey, populatePromise);
 
       try {
-        const result = await populatePromise;
-
-        // For default path, kick off background prefetch of full dataset
-        if (
-          !isPluginAvailable() &&
-          !this.backgroundPrefetching.has(filterKey)
-        ) {
-          this._kickOffBackgroundPrefetch(options, filterKey);
-        }
-
-        return result;
+        // Server-side pagination: each page is fetched on demand. We do NOT
+        // prefetch the full dataset -- on large deployments that unbounded
+        // fetch is hundreds of MB and was the source of the requests.db blob
+        // bloat and the slow-to-populate jobs page.
+        return await populatePromise;
       } finally {
         this.pendingRequests.delete(cacheKey);
       }
@@ -467,23 +370,6 @@ class JobsCacheManager {
       console.error('[JobsCacheManager] Error in getPaginatedJobs:', error);
       throw error;
     }
-  }
-
-  /**
-   * Kick off background prefetch of full dataset (default path only)
-   */
-  _kickOffBackgroundPrefetch(options, filterKey) {
-    console.log('[JobsCacheManager] Kicking off background prefetch');
-
-    const prefetchPromise = this._loadFullDatasetAndCacheAllPages(options)
-      .catch((err) => {
-        console.warn('[JobsCacheManager] Background prefetch failed:', err);
-      })
-      .finally(() => {
-        this.backgroundPrefetching.delete(filterKey);
-      });
-
-    this.backgroundPrefetching.set(filterKey, prefetchPromise);
   }
 
   /**
