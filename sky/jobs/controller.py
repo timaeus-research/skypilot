@@ -2422,10 +2422,31 @@ class ControllerManager:
                 await asyncio.sleep(60)
                 continue
 
+            # Compute at-capacity pools so their WAITING jobs are not claimed.
+            # A claimed pool job holds a capacity slot until DONE:
+            # scheduled_launch() bypasses the ALIVE transitions for pool jobs,
+            # so they stay LAUNCHING for their whole lifetime (barring a
+            # controller-failure recovery reset to WAITING, which also frees
+            # the slot). Fail open on error.
+            def _compute_full_pools():
+                candidate_pools = (
+                    managed_job_state.get_distinct_waiting_pools())
+                return scheduler.get_pools_at_capacity(candidate_pools)
+
+            try:
+                full_pools = await asyncio.to_thread(_compute_full_pools)
+            except Exception as e:  # pylint: disable=broad-except
+                logger.warning(
+                    f'Failed to compute pool capacity, admitting without '
+                    f'the pool gate this iteration: {e}')
+                full_pools = set()
+
             # Check if there are any jobs that are waiting to launch
             try:
                 waiting_job = await managed_job_state.get_waiting_job_async(
-                    pid=self._pid, pid_started_at=self._pid_started_at)
+                    pid=self._pid,
+                    pid_started_at=self._pid_started_at,
+                    excluded_pools=full_pools)
             except Exception as e:  # pylint: disable=broad-except
                 logger.error(f'Failed to get waiting job: {e}')
                 await asyncio.sleep(5)

@@ -24,7 +24,7 @@ The scheduling logic limits #running jobs according to three limits:
    consumes is memory.
    See sky/utils/controller_utils.py::_get_job_parallelism.
 3. The number of jobs that can be running in a pool at any given time, based on
-   the number of ready workers in the pool. (See _can_start_new_job.)
+   the number of ready workers in the pool. (See get_pools_at_capacity.)
 
 The state of the scheduler is entirely determined by the schedule_state column
 of all the jobs in the job_info table. This column should only be modified via
@@ -62,6 +62,7 @@ from sky.jobs import constants as managed_job_constants
 from sky.jobs import file_content_utils
 from sky.jobs import state
 from sky.jobs import utils as managed_job_utils
+from sky.serve import serve_utils
 from sky.skylet import constants
 from sky.utils import controller_utils
 from sky.utils import dag_utils
@@ -426,6 +427,23 @@ async def job_done_async(job_id: int, idempotent: bool = False):
         return
 
     await state.scheduler_set_done_async(job_id, idempotent)
+
+
+def get_pools_at_capacity(pools: Set[str]) -> Set[str]:
+    """Return the subset of `pools` that are at worker capacity.
+
+    A pool is full when its alive job count (LAUNCHING/ALIVE/ALIVE_WAITING/
+    ALIVE_BACKOFF) >= its number of READY replicas. Best-effort/soft gate:
+    computed outside the claim transaction, so concurrent controllers may
+    transiently over-admit by a bounded, self-correcting amount.
+    """
+    full = {
+        p for p in pools
+        if state.get_num_alive_jobs(p) >= len(serve_utils.get_ready_replicas(p))
+    }
+    if full:
+        logger.debug(f'Pools at capacity, holding their WAITING jobs: {full}')
+    return full
 
 
 if __name__ == '__main__':
