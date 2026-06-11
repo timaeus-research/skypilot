@@ -1,10 +1,66 @@
 """Lazy import for modules to avoid import error when not used."""
+import contextlib
 from importlib import util as importlib_util
 import functools
 import importlib
+import os
+import sys
 import threading
 import types
 from typing import Any, Callable, List, Optional, Tuple
+
+
+def _stream_is_broken(stream: Optional[Any]) -> bool:
+    """Whether a stdio stream is unusable for an import that may query it.
+
+    Some third-party modules touch ``sys.stdout`` at import time -- e.g. the
+    RunPod SDK pulls in ``tqdm_loggable``, which calls ``sys.stdout.isatty()``
+    at module level. In a long-lived controller process whose ``sys.stdout``
+    was pointed at a file that has since been closed, that call raises
+    ``ValueError: I/O operation on closed file`` and aborts the import.
+    """
+    if stream is None:
+        return True
+    try:
+        stream.isatty()
+    except Exception:  # pylint: disable=broad-except
+        # ValueError (closed file), OSError, or anything else means the stream
+        # cannot be safely queried during an import.
+        return True
+    return bool(getattr(stream, 'closed', False))
+
+
+@contextlib.contextmanager
+def _safe_import_streams():
+    """Point sys.stdout/stderr at a guaranteed-open stream during an import.
+
+    This is a no-op unless the current stream is actually broken, so the
+    common (healthy) case is byte-for-byte untouched. When a substitute is
+    needed we use a fresh dup of the process's real fd 1 (falling back to
+    ``os.devnull``) -- an independent OS handle that stays valid even if a
+    module were to capture it, and ``closefd=True`` guarantees closing our
+    wrapper never closes fd 1 itself. The original streams are always restored.
+    """
+    saved_stdout, saved_stderr = sys.stdout, sys.stderr
+    safe = None
+    try:
+        if _stream_is_broken(sys.stdout) or _stream_is_broken(sys.stderr):
+            try:
+                safe = os.fdopen(os.dup(1), 'w', closefd=True)
+            except OSError:
+                safe = open(os.devnull, 'w', encoding='utf-8')
+            if _stream_is_broken(sys.stdout):
+                sys.stdout = safe
+            if _stream_is_broken(sys.stderr):
+                sys.stderr = safe
+        yield
+    finally:
+        sys.stdout, sys.stderr = saved_stdout, saved_stderr
+        if safe is not None:
+            try:
+                safe.close()
+            except Exception:  # pylint: disable=broad-except
+                pass
 
 
 class LazyImport(types.ModuleType):
@@ -40,9 +96,17 @@ class LazyImport(types.ModuleType):
         with self._lock:
             if self._module is None:
                 try:
-                    self._module = importlib.import_module(self._module_name)
-                    if self._set_loggers is not None:
-                        self._set_loggers()
+                    # Guard against a closed sys.stdout/stderr: some modules
+                    # query the stream at import time (e.g. the RunPod SDK via
+                    # tqdm_loggable). Without this, a closed stream would raise
+                    # ValueError (not ImportError), escape the handler below,
+                    # leave self._module = None, and poison every later call.
+                    # See tests/.../adaptors/test_lazy_import_stdout.py.
+                    with _safe_import_streams():
+                        self._module = importlib.import_module(
+                            self._module_name)
+                        if self._set_loggers is not None:
+                            self._set_loggers()
                 except ImportError as e:
                     if self._import_error_message is not None:
                         raise ImportError(self._import_error_message) from e
