@@ -33,6 +33,135 @@ logger = sky_logging.init_logger(__name__)
 
 PROVISION_SCRIPTS_DIRECTORY_NAME = '.sky_provision'
 
+# podman-hpc 1.1.0's migrate step replaces a moved tag by renaming the
+# previous image's 'repo:tag' name to the bare 'repo' (drop_tag in
+# migrate2scratch.py) instead of removing the name. The second time the
+# same tag moves, two images end up holding the identical bare name, and
+# podman (>= 4.9) then refuses to load the read-only squash store entirely:
+#   Error: read-only image store assigns the same name to multiple images
+# After that, every podman command on every node exits 125 until the store
+# is repaired. Fixed upstream in podman-hpc v1.1.1 (commit d6f9fd9), which
+# removes names instead of renaming them.
+#
+# This script applies the upstream fix's semantics pre-emptively, editing
+# names in images.json without removing any image or squash file (files
+# may be mounted by running clusters, and generations can share squash
+# files, so deletion is never safe here):
+#   1. Prevention: strip the bare-name variants of the target image
+#      (argv[1]) from every holder, so the upcoming pull's drop_tag
+#      rename always lands on a free name. Variants cover podman's
+#      name normalization (docker.io/, docker.io/library/, localhost/).
+#      Digest references never collide and are left alone.
+#   2. Self-heal: for names already claimed by multiple images (a store
+#      poisoned before this fix), keep the newest claimant and strip the
+#      name from the rest.
+# Records left nameless stay in the store as dangling images, matching
+# what upstream's fixed drop_tag produces. The rewrite is atomic
+# (os.replace); concurrent pulls' own non-atomic writes are a pre-existing
+# podman-hpc limitation. Editing the JSON directly also works while podman
+# itself cannot load the store. Must stay Python 3.6 compatible (login
+# nodes run SLES python3.6).
+_FREE_SQUASH_STORE_NAMES_PY = """\
+import json
+import os
+import sys
+import tempfile
+import time
+
+squash_dir = os.environ.get('SQUASH_DIR')
+if not squash_dir:
+    scratch = os.environ.get('SCRATCH')
+    if not scratch:
+        print('[container] SQUASH_DIR and SCRATCH unset; '
+              'skipping squash store check')
+        sys.exit(0)
+    squash_dir = os.path.join(scratch, 'storage')
+images_json = os.path.join(squash_dir, 'overlay-images', 'images.json')
+print('[container] Checking squash store ' + images_json)
+if not os.path.exists(images_json):
+    sys.exit(0)
+
+images = None
+for attempt in range(3):
+    try:
+        with open(images_json) as f:
+            images = json.load(f)
+        break
+    except ValueError:
+        # Concurrent non-atomic writer (podman-hpc migrate); retry.
+        time.sleep(1)
+if images is None:
+    sys.exit('[container] images.json unreadable after retries')
+
+changed = False
+
+# Prevention: free the bare names drop_tag could mint for the target.
+# Tag detection deliberately mirrors podman-hpc's get_img_info.
+target = sys.argv[1] if len(sys.argv) > 1 else ''
+bare_names = set()
+if target and '@' not in target:
+    if ':' not in target:
+        target = target + ':latest'
+    bare = ':'.join(target.split(':')[:-1])
+    for prefix in ('', 'docker.io/', 'docker.io/library/', 'localhost/'):
+        bare_names.add(prefix + bare)
+for img in images:
+    names = img.get('names') or []
+    kept = [n for n in names if n not in bare_names]
+    if len(kept) != len(names):
+        print('[container] Freeing bare name(s) held by ' + img['id'][:12])
+        img['names'] = kept
+        changed = True
+
+# Self-heal: names still claimed by more than one image.
+claimants_by_name = {}
+for img in images:
+    for name in img.get('names') or []:
+        claimants_by_name.setdefault(name, {})[img['id']] = img
+for name, by_id in claimants_by_name.items():
+    if len(by_id) < 2:
+        continue
+    # Keep the newest build; older claimants are superseded generations.
+    # (Lexicographic compare of 'created' is close enough: it can only
+    # misorder same-second builds, which are equally stale.)
+    claimants = sorted(by_id.values(), key=lambda i: i.get('created') or '')
+    for img in claimants[:-1]:
+        print('[container] Stripping duplicated name ' + name +
+              ' from ' + img['id'][:12])
+        img['names'] = [n for n in (img.get('names') or []) if n != name]
+        changed = True
+
+if changed:
+    fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(images_json))
+    with os.fdopen(fd, 'w') as f:
+        json.dump(images, f)
+    os.replace(tmp_path, images_json)
+"""
+
+
+def _prevent_squash_store_name_collisions(
+        login_node_runner: 'command_runner.SSHCommandRunner',
+        container_image: str) -> None:
+    """Free squash-store image names that would (or already do) collide.
+
+    See _FREE_SQUASH_STORE_NAMES_PY for why collisions appear. Called
+    before ``podman-hpc pull`` so the migrate step inside the pull can
+    never mint a duplicate name, and so a store poisoned before this fix
+    self-heals on the next launch.
+    """
+    heal_cmd = (f'python3 -c {shlex.quote(_FREE_SQUASH_STORE_NAMES_PY)} '
+                f'{shlex.quote(container_image)}')
+    rc, stdout, stderr = login_node_runner.run(
+        heal_cmd,
+        log_path=str(provision_logging.get_log_path()),
+        stream_logs=False,
+        require_outputs=True)
+    subprocess_utils.handle_returncode(
+        rc,
+        heal_cmd,
+        'Failed to free stale image names in the podman-hpc squash store.',
+        stderr=f'{stdout}\n{stderr}')
+
 
 def _prepare_container_image_on_login_node(
     login_node_runner: 'command_runner.SSHCommandRunner',
@@ -71,6 +200,9 @@ def _prepare_container_image_on_login_node(
                                    stream_logs=False)
         subprocess_utils.handle_returncode(
             rc, login_cmd, f'podman-hpc login to {server!r} failed.')
+
+    logger.info('[container] Checking squash store for stale image names')
+    _prevent_squash_store_name_collisions(login_node_runner, container_image)
 
     logger.info(f'[container] Pulling image with podman-hpc: {container_image}')
     pull_cmd = f'podman-hpc pull {quoted_image}'
