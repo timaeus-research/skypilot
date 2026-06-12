@@ -426,6 +426,24 @@ export async function getManagedJobsWithClientPagination(options) {
 
 export async function getPoolStatus() {
   try {
+    // Job counts come from a separate endpoint; fire that fetch now so it
+    // runs concurrently with the pool status chain below — each costs >1s
+    // of server time, and awaiting them back-to-back doubles page latency.
+    // Errors resolve to empty jobs (counts are best-effort decoration), so
+    // the early returns below can't surface an unhandled rejection.
+    const jobsPromise = dashboardCache
+      .get(getManagedJobs, [
+        {
+          allUsers: true,
+          skipFinished: true,
+          fields: ['pool', 'status'],
+        },
+      ])
+      .catch((jobsError) => {
+        console.warn('Failed to fetch jobs for pool job counts:', jobsError);
+        return { jobs: [] };
+      });
+
     const response = await apiClient.post(`/jobs/pool_status`, {
       pool_names: null, // null means get all pools
     });
@@ -474,21 +492,12 @@ export async function getPoolStatus() {
     const data = await fetchedData.json();
     const poolData = data.return_value ? JSON.parse(data.return_value) : [];
 
-    // Also fetch managed jobs to get job counts by pool
+    // Join with the managed jobs fetch started above to get job counts by
+    // pool.
     let jobsData = { jobs: [] };
-    try {
-      const jobsResponse = await dashboardCache.get(getManagedJobs, [
-        {
-          allUsers: true,
-          skipFinished: true,
-          fields: ['pool', 'status'],
-        },
-      ]);
-      if (!jobsResponse.controllerStopped) {
-        jobsData = jobsResponse;
-      }
-    } catch (jobsError) {
-      console.warn('Failed to fetch jobs for pool job counts:', jobsError);
+    const jobsResponse = await jobsPromise;
+    if (!jobsResponse.controllerStopped) {
+      jobsData = jobsResponse;
     }
 
     // Process job counts by pool and status
