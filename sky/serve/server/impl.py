@@ -844,26 +844,33 @@ def status(
             use_legacy = True
 
     if use_legacy:
-        backend = backend_utils.get_backend_from_handle(handle)
-        assert isinstance(backend, backends.CloudVmRayBackend)
+        if isinstance(handle, backends.LocalResourcesHandle):
+            # Consolidation mode: the controller state DB is on this host, so
+            # query it directly. The codegen path below would spawn a fresh
+            # interpreter that pays ~1s of `import sky` per call.
+            serve_status_payload = serve_utils.get_service_status_encoded(
+                service_names, pool=pool)
+        else:
+            backend = backend_utils.get_backend_from_handle(handle)
+            assert isinstance(backend, backends.CloudVmRayBackend)
 
-        code = serve_utils.ServeCodeGen.get_service_status(service_names,
-                                                           pool=pool)
-        returncode, serve_status_payload, stderr = backend.run_on_head(
-            handle,
-            code,
-            require_outputs=True,
-            stream_logs=False,
-            separate_stderr=True)
+            code = serve_utils.ServeCodeGen.get_service_status(service_names,
+                                                               pool=pool)
+            returncode, serve_status_payload, stderr = backend.run_on_head(
+                handle,
+                code,
+                require_outputs=True,
+                stream_logs=False,
+                separate_stderr=True)
 
-        try:
-            subprocess_utils.handle_returncode(returncode,
-                                               code,
-                                               f'Failed to fetch {noun}s',
-                                               stderr,
-                                               stream_logs=True)
-        except exceptions.CommandError as e:
-            raise RuntimeError(e.error_msg) from e
+            try:
+                subprocess_utils.handle_returncode(returncode,
+                                                   code,
+                                                   f'Failed to fetch {noun}s',
+                                                   stderr,
+                                                   stream_logs=True)
+            except exceptions.CommandError as e:
+                raise RuntimeError(e.error_msg) from e
 
         service_records = serve_utils.load_service_status(serve_status_payload)
 
