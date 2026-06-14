@@ -107,13 +107,6 @@ def request_body_env_vars() -> dict:
     # local Kubernetes environment and should not be forwarded to the server,
     # which has its own cluster context configuration.
     env_vars.pop(kubernetes_adaptor.IN_CLUSTER_CONTEXT_NAME_ENV_VAR, None)
-    # Send the API server endpoint so the server knows its own external
-    # URL (needed for Slurm poll worker config). The config merge strips
-    # api_server from client overrides, but env vars survive.
-    if constants.SKY_API_SERVER_URL_ENV_VAR not in env_vars:
-        endpoint = skypilot_config.get_nested(('api_server', 'endpoint'), None)
-        if endpoint is not None:
-            env_vars[constants.SKY_API_SERVER_URL_ENV_VAR] = endpoint
     return env_vars
 
 
@@ -122,9 +115,9 @@ def get_override_skypilot_config_from_client() -> Dict[str, Any]:
     if annotations.is_on_api_server:
         return {}
     config = skypilot_config.to_dict()
-    # Remove the API server config from the override. The endpoint is
-    # propagated via SKYPILOT_API_SERVER_ENDPOINT env var instead
-    # (see request_body_env_vars).
+    # Remove the API server config, as we should not specify the SkyPilot
+    # server endpoint on the server side. This avoids the warning at
+    # server-side.
     config.pop_nested(('api_server',), default_value=None)
     # Remove the admin policy, as the policy has been applied on the client
     # side.
