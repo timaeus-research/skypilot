@@ -375,6 +375,185 @@ class TestTerminateInstances:
 
         mock_client.cancel_jobs_by_name.assert_not_called()
 
+    def test_terminate_instances_relaunch_leaves_terminal_job(self, tmp_path):
+        """Relaunch leaves a lingering terminal job + a fresh active one.
+
+        Regression test: the job cache is populated from `squeue --states all`,
+        which retains terminal jobs for up to MinJobAge (~300s). A relaunch of
+        the same deterministic cluster name submits a fresh sbatch, so `sky
+        down` can see two same-named cached jobs. terminate_instances must
+        cancel by name instead of crashing with an AssertionError.
+        """
+        from sky.adaptors.slurm import JobInfo
+        from sky.adaptors.slurm import SlurmClient
+        from sky.adaptors.slurm import SlurmJobInfo
+
+        mock_client = mock.MagicMock()
+        mock_client.job_tracker.side_effect = lambda name, **kw: (
+            SlurmClient.job_tracker(mock_client, name, **kw))
+        # Old job is terminal (FAILED), new job is RUNNING.
+        mock_client.query_jobs.return_value = [
+            JobInfo(job_id='12345', state='FAILED', reason=None, nodelist=None),
+            JobInfo(job_id='12346', state='RUNNING', reason=None,
+                    nodelist='node1'),
+        ]
+
+        cluster_name = 'test-cluster'
+        provider_config = {
+            'ssh': {
+                'hostname': 'localhost',
+                'port': '22',
+                'user': 'testuser',
+                'private_key': '/path/to/key',
+            }
+        }
+
+        with patch('sky.provision.slurm.instance.slurm.SlurmClient',
+                   return_value=mock_client), \
+             patch('sky.provision.slurm.instance.slurm_utils'
+                   '.is_inside_slurm_cluster', return_value=False), \
+             patch.object(SlurmJobInfo, '_get_db_path',
+                          return_value=str(tmp_path / 'test.db')):
+            # Must not raise AssertionError.
+            slurm_instance.terminate_instances(
+                cluster_name_on_cloud=cluster_name,
+                provider_config=provider_config,
+            )
+
+        # The active job should be cancelled by name (regardless of count).
+        mock_client.cancel_jobs_by_name.assert_called_once_with(cluster_name)
+
+    def test_terminate_instances_multiple_terminal_jobs(self, tmp_path):
+        """Multiple lingering terminal jobs require no action (no crash)."""
+        from sky.adaptors.slurm import JobInfo
+        from sky.adaptors.slurm import SlurmClient
+        from sky.adaptors.slurm import SlurmJobInfo
+
+        mock_client = mock.MagicMock()
+        mock_client.job_tracker.side_effect = lambda name, **kw: (
+            SlurmClient.job_tracker(mock_client, name, **kw))
+        mock_client.query_jobs.return_value = [
+            JobInfo(job_id='12345', state='FAILED', reason=None, nodelist=None),
+            JobInfo(job_id='12346', state='COMPLETED', reason=None,
+                    nodelist=None),
+        ]
+
+        cluster_name = 'test-cluster'
+        provider_config = {
+            'ssh': {
+                'hostname': 'localhost',
+                'port': '22',
+                'user': 'testuser',
+                'private_key': '/path/to/key',
+            }
+        }
+
+        with patch('sky.provision.slurm.instance.slurm.SlurmClient',
+                   return_value=mock_client), \
+             patch('sky.provision.slurm.instance.slurm_utils'
+                   '.is_inside_slurm_cluster', return_value=False), \
+             patch.object(SlurmJobInfo, '_get_db_path',
+                          return_value=str(tmp_path / 'test.db')):
+            slurm_instance.terminate_instances(
+                cluster_name_on_cloud=cluster_name,
+                provider_config=provider_config,
+            )
+
+        mock_client.cancel_jobs_by_name.assert_not_called()
+
+
+class TestGetClusterInfo:
+    """Test slurm_instance.get_cluster_info()."""
+
+    def _make_provider_config(self):
+        return {
+            'ssh': {
+                'hostname': 'localhost',
+                'port': '22',
+                'user': 'testuser',
+                'private_key': '/path/to/key',
+            }
+        }
+
+    def test_get_cluster_info_multiple_running_jobs_picks_newest(
+            self, tmp_path):
+        """Multiple running jobs for one cluster must not crash a status query.
+
+        Regression test: a relaunch of the same deterministic cluster name can
+        momentarily leave more than one running job. get_cluster_info should
+        warn and select the newest (highest job ID) rather than asserting.
+        """
+        from sky.adaptors.slurm import JobInfo
+        from sky.adaptors.slurm import SlurmClient
+        from sky.adaptors.slurm import SlurmJobInfo
+
+        mock_client = mock.MagicMock()
+        mock_client.job_tracker.side_effect = lambda name, **kw: (
+            SlurmClient.job_tracker(mock_client, name, **kw))
+        mock_client.query_jobs.return_value = [
+            JobInfo(job_id='12345', state='RUNNING', reason=None,
+                    nodelist='node1'),
+            JobInfo(job_id='12346', state='RUNNING', reason=None,
+                    nodelist='node2'),
+        ]
+        # The newest job (highest ID) should be the one whose nodes are used.
+        mock_client.get_job_nodes.return_value = (['node2'], ['10.0.0.2'])
+
+        cluster_name = 'test-cluster'
+
+        with patch('sky.provision.slurm.instance.slurm.SlurmClient',
+                   return_value=mock_client), \
+             patch('sky.provision.slurm.instance.skypilot_config'
+                   '.get_effective_region_config', return_value=None), \
+             patch.object(SlurmJobInfo, '_get_db_path',
+                          return_value=str(tmp_path / 'test.db')):
+            # Must not raise AssertionError.
+            info = slurm_instance.get_cluster_info(
+                region='test-region',
+                cluster_name_on_cloud=cluster_name,
+                provider_config=self._make_provider_config(),
+            )
+
+        # Newest job (12346) should be selected.
+        mock_client.get_job_nodes.assert_called_once_with('12346')
+        assert info.head_instance_id == slurm_utils.instance_id(
+            '12346', 'node2')
+
+    def test_get_cluster_info_ignores_terminal_jobs(self, tmp_path):
+        """A lingering terminal job alongside one running job is ignored."""
+        from sky.adaptors.slurm import JobInfo
+        from sky.adaptors.slurm import SlurmClient
+        from sky.adaptors.slurm import SlurmJobInfo
+
+        mock_client = mock.MagicMock()
+        mock_client.job_tracker.side_effect = lambda name, **kw: (
+            SlurmClient.job_tracker(mock_client, name, **kw))
+        mock_client.query_jobs.return_value = [
+            JobInfo(job_id='12346', state='FAILED', reason=None, nodelist=None),
+            JobInfo(job_id='12345', state='RUNNING', reason=None,
+                    nodelist='node1'),
+        ]
+        mock_client.get_job_nodes.return_value = (['node1'], ['10.0.0.1'])
+
+        cluster_name = 'test-cluster'
+
+        with patch('sky.provision.slurm.instance.slurm.SlurmClient',
+                   return_value=mock_client), \
+             patch('sky.provision.slurm.instance.skypilot_config'
+                   '.get_effective_region_config', return_value=None), \
+             patch.object(SlurmJobInfo, '_get_db_path',
+                          return_value=str(tmp_path / 'test.db')):
+            info = slurm_instance.get_cluster_info(
+                region='test-region',
+                cluster_name_on_cloud=cluster_name,
+                provider_config=self._make_provider_config(),
+            )
+
+        # Only the RUNNING job (12345) should be used.
+        mock_client.get_job_nodes.assert_called_once_with('12345')
+        assert info.head_instance_id == slurm_utils.instance_id(
+            '12345', 'node1')
+
 
 class TestSlurmGPUDefaults:
     """Test Slurm GPU CPU/memory allocation.

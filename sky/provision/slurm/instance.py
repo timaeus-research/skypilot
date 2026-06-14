@@ -1451,9 +1451,26 @@ def get_cluster_info(
             provider_name='slurm',
             provider_config=provider_config,
         )
-    assert len(running_jobs) == 1, (
-        f'Multiple running jobs found for cluster {cluster_name_on_cloud}: '
-        f'{running_jobs}')
+
+    if len(running_jobs) > 1:
+        # A relaunch of the same cluster name can momentarily leave more than
+        # one running job for the deterministic cluster_name_on_cloud (e.g. an
+        # old job has not fully exited when a new sbatch starts running). A
+        # status query must not crash here, so warn and pick the newest job.
+        # Slurm job IDs are monotonically increasing, so the largest numeric
+        # ID is the most recent submission.
+        def _job_id_sort_key(job: str) -> int:
+            try:
+                # Handle array/het job IDs like "123_4" or "123+0" by sorting
+                # on the leading numeric component.
+                return int(job.split('_')[0].split('+')[0])
+            except ValueError:
+                return -1
+
+        running_jobs = sorted(running_jobs, key=_job_id_sort_key, reverse=True)
+        logger.warning(
+            f'Multiple running jobs found for cluster {cluster_name_on_cloud}: '
+            f'{running_jobs}. Using the newest one ({running_jobs[0]}).')
 
     job_id = running_jobs[0]
     # Running jobs should already have nodes allocated
@@ -1548,29 +1565,39 @@ def terminate_instances(
         )
     tracker = client.job_tracker(cluster_name_on_cloud)
     tracker.poll()
+    # The job cache is populated from `squeue --states all`, which retains
+    # terminal jobs (COMPLETED/FAILED/CANCELLED/...) for up to MinJobAge
+    # (~300s). A relaunch of the same cluster name can therefore leave a
+    # lingering terminal job alongside a fresh active one, so we must not
+    # assume a single cached job here. Filter to active (non-terminal,
+    # non-completing) jobs to decide whether scancel is needed.
     job_ids = tracker.jobs()
     if not job_ids:
         logger.debug(f'Job for cluster {cluster_name_on_cloud} not found, '
                      'it may have been terminated.')
         return
-    assert len(job_ids) == 1, (
-        f'Multiple jobs found for cluster {cluster_name_on_cloud}: {job_ids}')
 
-    info = tracker.job_info(job_ids[0])
-    job_state = info.state if info is not None else None
     # Terminal states where scancel is not needed or will fail.
     terminal_states = {
         'COMPLETED', 'CANCELLED', 'FAILED', 'TIMEOUT', 'NODE_FAIL', 'PREEMPTED',
         'SPECIAL_EXIT'
     }
-    if job_state in terminal_states:
+    active_jobs = [
+        j for j in job_ids
+        if (tracker.job_info(j) or _EMPTY_JOB_INFO).state not in terminal_states
+    ]
+    if not active_jobs:
         logger.debug(
-            f'Job for cluster {cluster_name_on_cloud} is already in a terminal '
-            f'state {job_state}. No action needed.')
+            f'All jobs for cluster {cluster_name_on_cloud} are already in a '
+            'terminal state. No action needed.')
         return
 
-    if job_state == 'COMPLETING':
-        # Job is already being terminated. No action needed.
+    completing_jobs = [
+        j for j in active_jobs
+        if (tracker.job_info(j) or _EMPTY_JOB_INFO).state == 'COMPLETING'
+    ]
+    if len(completing_jobs) == len(active_jobs):
+        # All active jobs are already being terminated. No action needed.
         logger.debug(
             f'Job for cluster {cluster_name_on_cloud} is already completing. '
             'No action needed.')
