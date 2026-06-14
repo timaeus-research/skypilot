@@ -498,8 +498,14 @@ def start_skylet_on_head_node(
     # pylint: disable=import-outside-toplevel
     from sky.utils import controller_utils
 
-    def _set_skypilot_env_var_cmd() -> str:
-        """Sets the skypilot environment variables on the remote machine."""
+    def _set_skypilot_env_var_cmd(separator: str = '; ') -> str:
+        """Sets the skypilot environment variables on the remote machine.
+
+        Args:
+            separator: How to join the `export K=V` statements. Defaults to
+                '; ' for inline use; pass '\\n' to write one export per line
+                (e.g. into an env file sourced by the podman-hpc batch step).
+        """
         env_vars = {
             k: str(v) for (k, v) in env_options.Options.all_options().items()
         }
@@ -552,7 +558,7 @@ def start_skylet_on_head_node(
         # exotic K8s context derived region/zone, a hyphenated GPU type,
         # or a future env var that carries a path or sentence) cannot
         # break the export. shlex.quote is a no-op on plain alphanumerics.
-        return '; '.join(
+        return separator.join(
             f'export {k}={shlex.quote(v)}' for k, v in env_vars.items())
 
     runners = provision.get_command_runners(cluster_info.provider_name,
@@ -569,13 +575,40 @@ def start_skylet_on_head_node(
     container_runtime = provider_config.get('container_runtime')
     if (cluster_info.provider_name == 'slurm' and
             container_runtime == 'podman-hpc'):
-        # The runner's srun wrapper sets HOME to sky_cluster_home_dir,
-        # so $HOME/.sky_start_skylet resolves to the correct path that
-        # the sbatch script is watching.
+        # The Skylet is launched by the sbatch batch step (see
+        # sky/provision/slurm/instance.py:_sbatch_keep_alive_block), which
+        # only exports HOME and SKY_RUNTIME_DIR. Without the heartbeat/usage
+        # context the batch-step Skylet would emit heartbeats with cloud/
+        # region/zone/gpu/instance_type/user/use_spot = None and lose
+        # usage-run-id tagging. We therefore write the same exports the
+        # non-podman-hpc path prepends to the Skylet launch into an env file
+        # that the batch step sources before starting the Skylet.
+        #
+        # The usage run id is exported directly (usage_lib prefers the
+        # SKYPILOT_USAGE_RUN_ID env var over the on-disk file), so the
+        # heartbeat carries the launch operation's run id.
+        #
+        # One `export K=V` per line so values are never re-parsed (a
+        # shell-quoted value may itself contain a ';').
+        env_lines = _set_skypilot_env_var_cmd(separator='\n')
+        env_lines += (f'\nexport {usage_constants.USAGE_RUN_ID_ENV_VAR}='
+                      f'{shlex.quote(usage_lib.messages.usage.run_id)}\n')
+        # The runner's srun wrapper sets HOME to /root (in-container), which
+        # is the runtime dir on the host. Both $HOME/.sky_skylet_env and
+        # $HOME/.sky_start_skylet therefore resolve to the runtime-dir paths
+        # that the host-side sbatch script reads via SKY_RUNTIME_DIR.
+        env_file = constants.SLURM_SKYLET_ENV_FILE
         signal_file = constants.SLURM_SKYLET_START_SIGNAL
         logger.info('Signaling sbatch script to start Skylet '
                     '(proctrack/cgroup mode)')
+        # Write the env file atomically (write to a temp file then mv) and
+        # only touch the signal file after, so the batch step never sources
+        # a partially-written env file.
         returncode, stdout, stderr = head_runner.run(
+            f'cat > $HOME/{env_file}.tmp <<\'SKY_SKYLET_ENV_EOF\'\n'
+            f'{env_lines}'
+            f'SKY_SKYLET_ENV_EOF\n'
+            f'mv $HOME/{env_file}.tmp $HOME/{env_file} && '
             f'touch $HOME/{signal_file}',
             stream_logs=False,
             require_outputs=True,

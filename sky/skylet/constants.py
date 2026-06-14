@@ -719,6 +719,15 @@ SLURM_PROCTRACK_TYPE_FILE = '.sky_proctrack_type'
 # the Skylet must be launched from the batch step's cgroup to survive.
 SLURM_SKYLET_START_SIGNAL = '.sky_start_skylet'
 
+# Env file written by start_skylet_on_head_node alongside the start
+# signal, holding the heartbeat/usage exports (SKYPILOT_HEARTBEAT_* and
+# SKYPILOT_USAGE_RUN_ID). The batch-step Skylet launcher sources it so
+# the Skylet's heartbeat carries the same cloud/region/zone/gpu/user/
+# usage-run-id context as the non-podman-hpc path. Lives in the runtime
+# dir (in-container HOME=/root), which the host batch step reads via
+# SKY_RUNTIME_DIR.
+SLURM_SKYLET_ENV_FILE = '.sky_skylet_env'
+
 SSH_DISABLE_LATENCY_MEASUREMENT_ENV_VAR = (
     f'{SKYPILOT_ENV_VAR_PREFIX}SSH_DISABLE_LATENCY_MEASUREMENT')
 
