@@ -679,6 +679,13 @@ def test_restful_policy(add_example_policy_paths, task):
         assert config.get_nested(('aws', 'use_spot'), False) is True
 
 
+# The policy server subprocess does a full `import sky` plus uvicorn startup.
+# Under a heavily parallel test run (pytest-xdist) this can take well over a
+# few seconds, so use a generous bounded timeout to avoid flaky failures while
+# still failing fast if the process actually crashes on startup.
+_POLICY_SERVER_STARTUP_TIMEOUT = 60.0
+
+
 @contextlib.contextmanager
 def _policy_server(policy: str) -> Iterator[str]:
     port = common_utils.find_free_port(start_port=8080)
@@ -693,12 +700,23 @@ def _policy_server(policy: str) -> Iterator[str]:
     proc = subprocess.Popen(
         f'python {POLICY_PATH}/example_server/dynamic_policy_server.py --port {port} --policy {policy}',
         shell=True,
-        env=env)
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT)
     start_time = time.time()
     server_ready = False
-    while time.time() - start_time < 5.0:
+    while time.time() - start_time < _POLICY_SERVER_STARTUP_TIMEOUT:
+        # Fail fast if the server process exited before becoming ready (e.g.
+        # an import error), instead of waiting for the full timeout.
+        if proc.poll() is not None:
+            output = ''
+            if proc.stdout is not None:
+                output = proc.stdout.read().decode('utf-8', errors='replace')
+            raise RuntimeError(
+                f'Policy server on port {port} exited early with code '
+                f'{proc.returncode}. Output:\n{output}')
         try:
-            response = requests.get(f'http://localhost:{port}', timeout=0.1)
+            response = requests.get(f'http://localhost:{port}', timeout=1.0)
             if response.status_code == 200:
                 server_ready = True
                 break
@@ -709,12 +727,25 @@ def _policy_server(policy: str) -> Iterator[str]:
 
     if not server_ready:
         proc.terminate()
+        try:
+            output = proc.communicate(timeout=5)[0]
+            output = (output or b'').decode('utf-8', errors='replace')
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            output = ''
         raise RuntimeError(
-            f'Policy server on port {port} failed to start within 5 seconds')
+            f'Policy server on port {port} failed to start within '
+            f'{_POLICY_SERVER_STARTUP_TIMEOUT} seconds. Output:\n{output}')
     try:
         yield f'http://localhost:{port}'
     finally:
         proc.terminate()
+        # Reap the process and close pipes to avoid resource leaks/zombies.
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
 
 
 def test_restful_policy_server(add_example_policy_paths, task):
