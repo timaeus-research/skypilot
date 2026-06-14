@@ -591,12 +591,15 @@ export function useSingleManagedJob(jobId, refreshTrigger = 0) {
   return { jobData, loading };
 }
 
-export async function streamManagedJobLogs({
-  jobId,
-  task = null,
-  controller = false,
+// Shared implementation for streaming log endpoints (`/jobs/logs`,
+// `/jobs/pool_logs`): POSTs the request body and forwards streamed chunks
+// to `onNewLog`, bailing out after 30s without data.
+async function streamLogsRequest({
+  path,
+  requestBody,
   signal,
   onNewLog,
+  timeoutMessage,
 }) {
   // Measure timeout from last received data, not from start of request.
   const inactivityTimeout = 30000; // 30 seconds of no data activity
@@ -629,19 +632,13 @@ export async function streamManagedJobLogs({
   // Create the fetch promise
   const fetchPromise = (async () => {
     try {
-      const requestBody = {
-        controller: controller,
-        follow: false,
-        job_id: jobId,
-        tail: DEFAULT_TAIL_LINES,
-        task: task,
-      };
-
       const response = await apiClient.fetchImmediate(
-        '/jobs/logs',
+        path,
         requestBody,
         'POST',
-        { signal }
+        {
+          signal,
+        }
       );
 
       // Stream the logs
@@ -702,11 +699,58 @@ export async function streamManagedJobLogs({
   // If we timed out due to inactivity, show a more informative message
   if (result.timeout) {
     showToast(
-      `Log request for job ${jobId} timed out after ${inactivityTimeout / 1000}s of inactivity`,
+      `${timeoutMessage} timed out after ${inactivityTimeout / 1000}s of inactivity`,
       'warning'
     );
     return;
   }
+}
+
+export async function streamManagedJobLogs({
+  jobId,
+  task = null,
+  controller = false,
+  signal,
+  onNewLog,
+}) {
+  await streamLogsRequest({
+    path: '/jobs/logs',
+    requestBody: {
+      controller: controller,
+      follow: false,
+      job_id: jobId,
+      tail: DEFAULT_TAIL_LINES,
+      task: task,
+    },
+    signal,
+    onNewLog,
+    timeoutMessage: `Log request for job ${jobId}`,
+  });
+}
+
+export async function streamPoolLogs({
+  poolName,
+  workerId = null,
+  controller = false,
+  signal,
+  onNewLog,
+}) {
+  await streamLogsRequest({
+    path: '/jobs/pool_logs',
+    requestBody: {
+      pool_name: poolName,
+      // The backend requires worker_id to be set iff target is 'replica'.
+      target: controller ? 'controller' : 'replica',
+      worker_id: controller ? null : workerId,
+      follow: false,
+      tail: DEFAULT_TAIL_LINES,
+    },
+    signal,
+    onNewLog,
+    timeoutMessage: controller
+      ? `Controller log request for pool ${poolName}`
+      : `Log request for pool ${poolName} worker ${workerId}`,
+  });
 }
 
 export async function handleJobAction(action, jobId, cluster) {
