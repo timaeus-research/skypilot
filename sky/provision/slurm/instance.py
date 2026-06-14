@@ -470,10 +470,18 @@ def _sbatch_keep_alive_block(
         cluster_name_on_cloud)
     signal_file = (f'{skypilot_runtime_dir}/'
                    f'{skylet_constants.SLURM_SKYLET_START_SIGNAL}')
+    # Env file written by start_skylet_on_head_node (in-container HOME=/root,
+    # which is skypilot_runtime_dir on the host). It carries the heartbeat/
+    # usage exports (SKYPILOT_HEARTBEAT_*, SKYPILOT_USAGE_RUN_ID) so the
+    # batch-step Skylet's heartbeat matches the non-podman-hpc path. Sourced
+    # with `set -a` so the exports propagate into the Skylet process.
+    env_file = (f'{skypilot_runtime_dir}/'
+                f'{skylet_constants.SLURM_SKYLET_ENV_FILE}')
     skylet_cmd = (
         f'source {skypilot_runtime_dir}/skypilot-runtime/bin/activate && '
         f'export HOME={sky_cluster_home_dir} && '
         f'export SKY_RUNTIME_DIR={skypilot_runtime_dir} && '
+        f'set -a; [ -f {env_file} ] && . {env_file}; set +a && '
         f'python -m sky.skylet.attempt_skylet')
     auth_keys_src = f'{sky_cluster_home_dir}/.ssh/authorized_keys'
     dropbear_port = slurm_utils.PODMAN_HPC_DROPBEAR_PORT
