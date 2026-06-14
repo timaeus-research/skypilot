@@ -21,6 +21,7 @@ from typing import (Any, Callable, Dict, Iterable, List, Optional, Tuple, Type,
 import uuid
 
 import colorama
+import filelock
 
 from sky import exceptions
 from sky import sky_logging
@@ -68,6 +69,15 @@ RSYNC_NO_OWNER_NO_GROUP_OPTION = '--no-owner --no-group'
 
 _HASH_MAX_LENGTH = 10
 _DEFAULT_CONNECT_TIMEOUT = 30
+
+# Bound on how long we wait to acquire the ControlMaster warmup lock. The
+# warmup is a best-effort optimization, so on timeout we degrade gracefully
+# instead of failing the operation.
+_WARMUP_LOCK_TIMEOUT = 30
+# Bound on the background `ssh -fN` warmup subprocess. Without this a hung
+# connect could pin the warmup lock for the full lock-acquire window and
+# starve concurrent waiters.
+_WARMUP_SSH_TIMEOUT = 20
 
 DEFAULT_SSH_CONTROL_NAME = '__default__'
 
@@ -1156,46 +1166,71 @@ class SSHCommandRunner(CommandRunner):
         if control_dir is None:
             return
         lock_path = os.path.join(control_dir, '.warmup.lock')
-        import filelock  # pylint: disable=import-outside-toplevel
-        with filelock.FileLock(lock_path, timeout=30):
-            base = self.ssh_base_command(ssh_mode=SshMode.NON_INTERACTIVE,
-                                         port_forward=None,
-                                         connect_timeout=None)
-            # Use shell=True with ' '.join, matching how SSHCommandRunner
-            # invokes ssh elsewhere. ssh_options_list shlex.quote()s the
-            # ProxyCommand value to be safe for shell-mode invocation; if
-            # we used subprocess.run with a list (no shell), the outer
-            # quotes would be passed through to ssh and break system()'s
-            # `/bin/sh -c <value>` invocation (the shell would see the
-            # whole quoted string as a single word).
-            check_cmd = ' '.join(base + ['-O', 'check'])
-            rc = subprocess.call(check_cmd,
-                                 shell=True,
-                                 stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
-            if rc == 0:
-                return
-            # Override LogLevel=ERROR (set in ssh_options_list) with INFO
-            # so connection-level errors surface in stderr. ssh takes the
-            # first value of each -o option, so we replace rather than
-            # append.
-            warm_base = [
-                'LogLevel=INFO' if part == 'LogLevel=ERROR' else part
-                for part in base
-            ]
-            start_cmd = ' '.join(warm_base + ['-fN'])
-            logger.debug('Warming up ControlMaster: %s', start_cmd)
-            result = subprocess.run(start_cmd,
-                                    shell=True,
-                                    stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE,
-                                    check=False)
-            if result.returncode != 0:
-                stderr = result.stderr.decode('utf-8', errors='replace').strip()
-                logger.warning(
-                    'ControlMaster warmup failed (rc=%d).\nCommand: %s\n'
-                    'stderr: %s', result.returncode, start_cmd, stderr or
-                    '(empty)')
+        # The warmup is a best-effort optimization shared across all runners
+        # targeting the same host (via DEFAULT_SSH_CONTROL_NAME). Under
+        # contention (e.g. concurrent API-server processes warming the same
+        # proxy-jump host) the lock may not be acquired within the timeout.
+        # Degrade gracefully in that case: subsequent ssh just opens its own
+        # connection. This matches how filelock.Timeout is handled in
+        # sky/utils/locks.py and sky/workspaces/core.py.
+        try:
+            with filelock.FileLock(lock_path, timeout=_WARMUP_LOCK_TIMEOUT):
+                base = self.ssh_base_command(ssh_mode=SshMode.NON_INTERACTIVE,
+                                             port_forward=None,
+                                             connect_timeout=None)
+                # Use shell=True with ' '.join, matching how SSHCommandRunner
+                # invokes ssh elsewhere. ssh_options_list shlex.quote()s the
+                # ProxyCommand value to be safe for shell-mode invocation; if
+                # we used subprocess.run with a list (no shell), the outer
+                # quotes would be passed through to ssh and break system()'s
+                # `/bin/sh -c <value>` invocation (the shell would see the
+                # whole quoted string as a single word).
+                check_cmd = ' '.join(base + ['-O', 'check'])
+                rc = subprocess.call(check_cmd,
+                                     shell=True,
+                                     stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+                if rc == 0:
+                    return
+                # Override LogLevel=ERROR (set in ssh_options_list) with INFO
+                # so connection-level errors surface in stderr. ssh takes the
+                # first value of each -o option, so we replace rather than
+                # append.
+                warm_base = [
+                    'LogLevel=INFO' if part == 'LogLevel=ERROR' else part
+                    for part in base
+                ]
+                start_cmd = ' '.join(warm_base + ['-fN'])
+                logger.debug('Warming up ControlMaster: %s', start_cmd)
+                # Bound the subprocess so a hung connect cannot pin the lock
+                # for the full lock-acquire window and starve waiters. `ssh
+                # -fN` forks to the background once the master is up, so this
+                # normally returns well within the timeout.
+                try:
+                    result = subprocess.run(start_cmd,
+                                            shell=True,
+                                            stdout=subprocess.PIPE,
+                                            stderr=subprocess.PIPE,
+                                            timeout=_WARMUP_SSH_TIMEOUT,
+                                            check=False)
+                except subprocess.TimeoutExpired:
+                    logger.warning(
+                        'ControlMaster warmup timed out after %ds.\n'
+                        'Command: %s', _WARMUP_SSH_TIMEOUT, start_cmd)
+                    return
+                if result.returncode != 0:
+                    stderr = result.stderr.decode('utf-8',
+                                                  errors='replace').strip()
+                    logger.warning(
+                        'ControlMaster warmup failed (rc=%d).\nCommand: %s\n'
+                        'stderr: %s', result.returncode, start_cmd, stderr or
+                        '(empty)')
+        except filelock.Timeout:
+            logger.warning(
+                'Could not acquire the ControlMaster warmup lock at %s '
+                'within %ds; skipping warmup. Subsequent SSH connections '
+                'will open their own connections.', lock_path,
+                _WARMUP_LOCK_TIMEOUT)
 
     def _retry_with_interactive_auth(
             self, session_id: str, command: List[str], log_path: str,
