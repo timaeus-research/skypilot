@@ -16,10 +16,19 @@ from sky.utils import locks
 
 logger = sky_logging.init_logger(__name__)
 
+# Bounded acquisition timeout for the search+buy lock. A hung (not
+# crashed) lock holder would otherwise wedge every other Vast launch
+# forever with no diagnostic; with a timeout, a stuck holder instead
+# surfaces a clear locks.LockTimeout. Chosen to match the default vast
+# `launch_timeout` (600s): a launch already gives up after that long, so
+# waiting longer for the lock cannot help.
+_LAUNCH_LOCK_TIMEOUT_SECONDS = 600
+
 # Cross-process lock for the search+buy critical section.  Prevents
 # concurrent pool worker processes from purchasing the same Vast offer
 # before it is removed from the search results.
-_launch_lock = locks.get_lock('vast-launch')
+_launch_lock = locks.get_lock('vast-launch',
+                              timeout=_LAUNCH_LOCK_TIMEOUT_SECONDS)
 
 
 def list_instances() -> Dict[str, Dict[str, Any]]:
@@ -253,6 +262,9 @@ def launch(name: str,
 
     # Lock the search+buy critical section so concurrent workers cannot
     # purchase the same offer before it disappears from search results.
+    # Only search_offers + create_instance need mutual exclusion; the lock
+    # has a bounded acquisition timeout (see _LAUNCH_LOCK_TIMEOUT_SECONDS) so
+    # a stuck holder raises locks.LockTimeout instead of blocking forever.
     with _launch_lock:
         instance_list = vast.vast().search_offers(query=query_str)
 
@@ -267,9 +279,12 @@ def launch(name: str,
             launch_params['price'] = instance_touse.get('min_bid')
 
         new_instance_contract = vast.vast().create_instance(**launch_params)
-        # Give the Vast API time to remove the purchased offer from
-        # search results before the next worker searches.
-        time.sleep(post_launch_delay)
+
+    # Give the Vast API time to remove the purchased offer from search
+    # results before the next worker searches. This delay only needs to
+    # gate the *next* search, not provide mutual exclusion, so we sleep
+    # outside the lock to avoid needlessly serializing every worker's delay.
+    time.sleep(post_launch_delay)
 
     new_instance = vast.vast().show_instance(
         id=new_instance_contract['new_contract'])
