@@ -300,9 +300,9 @@ def test_get_server_url_reads_endpoint_env_var():
     """
     from sky.skylet import constants
     common.get_server_url.cache_clear()
-    with mock.patch.dict(os.environ,
-                         {constants.SKY_API_SERVER_URL_ENV_VAR:
-                              'https://sky.example.com/'}):
+    with mock.patch.dict(
+            os.environ,
+        {constants.SKY_API_SERVER_URL_ENV_VAR: 'https://sky.example.com/'}):
         assert common.get_server_url() == 'https://sky.example.com'
     common.get_server_url.cache_clear()
 
