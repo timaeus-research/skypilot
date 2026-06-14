@@ -611,3 +611,131 @@ class TestCloudVmRayBackendTeardownNoLock:
 
         mock_run_on_head.assert_not_called()
         mock_get_yaml.assert_called_once_with(refreshed_handle.cluster_yaml)
+
+
+class TestSlurmPodmanHpcTailLogs:
+    """Tests for the Slurm podman-hpc branch of CloudVmRayBackend.tail_logs().
+
+    Regression test for M5: the tail command piped ``tail ... | sed`` and
+    returned the pipeline's exit code, which is the LAST stage (sed) and is
+    always 0 even when ``tail`` failed on a missing/empty log glob. That made
+    a missing log / dead stream look like JobExitCode.SUCCEEDED (0). The fix
+    captures ${PIPESTATUS[0]} and resolves a concrete log file, failing
+    loudly (nonzero) when nothing is found.
+    """
+
+    @staticmethod
+    def _capture_tail_cmd(backend, handle, **tail_kwargs):
+        """Invoke tail_logs and return the shell command passed to run_driver."""
+        captured = {}
+
+        def _fake_run_driver(cmd, **_kwargs):
+            captured['cmd'] = cmd
+            return 0
+
+        fake_runner = MagicMock()
+        fake_runner.run_driver.side_effect = _fake_run_driver
+
+        with patch.object(handle, 'is_slurm_podman_hpc', return_value=True), \
+            patch.object(handle, 'get_command_runners',
+                         return_value=[fake_runner]), \
+            patch('threading.current_thread',
+                  return_value=object()):
+            backend.tail_logs(handle, **tail_kwargs)
+        return captured['cmd']
+
+    def _make_handle(self):
+        handle = TestCloudVmRayBackendTeardownNoLock._make_handle(
+            'test-cluster', '/tmp/x.yaml', has_ray=True)
+        return handle
+
+    def test_follow_cmd_propagates_tail_exit_via_pipestatus(self):
+        """The follow command must propagate tail's exit code, not sed's."""
+        backend = cloud_vm_ray_backend.CloudVmRayBackend()
+        handle = self._make_handle()
+        cmd = self._capture_tail_cmd(backend,
+                                     handle,
+                                     job_id=5,
+                                     follow=True,
+                                     tail=0)
+        # The pipeline exit code must be derived from tail, not the final
+        # sed stage. Guard against the original bug where ``| sed`` masked
+        # tail's failure.
+        assert '${PIPESTATUS[0]}' in cmd, cmd
+        assert '| sed -n' in cmd, cmd
+        # A concrete log file is resolved and validated before tailing.
+        assert 'if [ -z "$log_file" ] || [ ! -f "$log_file" ]; then' in cmd, cmd
+
+    def test_no_follow_cmd_has_no_pipe(self):
+        """Without follow there is no sed pipe, so tail's code is direct."""
+        backend = cloud_vm_ray_backend.CloudVmRayBackend()
+        handle = self._make_handle()
+        cmd = self._capture_tail_cmd(backend,
+                                     handle,
+                                     job_id=5,
+                                     follow=False,
+                                     tail=10)
+        assert '| sed -n' not in cmd, cmd
+        assert 'tail -n 10 "$log_file"' in cmd, cmd
+
+    @pytest.mark.parametrize('follow', [True, False])
+    def test_missing_log_returns_nonzero(self, tmp_path, follow):
+        """End-to-end: a missing log makes the generated command exit nonzero.
+
+        This is the core of the bug: previously the command exited 0
+        (SUCCEEDED) for a missing log. We run the actual generated command
+        under bash against a temp filesystem to assert real semantics.
+        """
+        import subprocess
+
+        backend = cloud_vm_ray_backend.CloudVmRayBackend()
+        handle = self._make_handle()
+        # job_id 999 has no log dir under tmp_path.
+        cmd = self._capture_tail_cmd(backend,
+                                     handle,
+                                     job_id=999,
+                                     follow=follow,
+                                     tail=0)
+        # Point ~/sky_logs at an empty temp dir.
+        cmd = cmd.replace('~/sky_logs', str(tmp_path))
+        proc = subprocess.run(['bash', '-c', cmd],
+                              capture_output=True,
+                              text=True,
+                              timeout=10)
+        assert proc.returncode != 0, (
+            f'Missing log must not exit 0 (SUCCEEDED). '
+            f'rc={proc.returncode} stderr={proc.stderr}')
+        assert proc.returncode == int(
+            cloud_vm_ray_backend.exceptions.JobExitCode.FAILED), proc.stderr
+
+    def test_present_log_with_sentinel_succeeds(self, tmp_path):
+        """A clean sentinel-terminated stream still returns success (0)."""
+        import subprocess
+
+        from sky.skylet import constants
+
+        log_dir = tmp_path / '5-myjob'
+        log_dir.mkdir()
+        # Sentinel already present so ``sed q`` terminates promptly without
+        # needing tail -f to observe growth.
+        (log_dir / 'run.log').write_text(
+            f'line1\nline2\n{constants.SKY_JOB_DONE_SENTINEL}\nafter\n')
+
+        backend = cloud_vm_ray_backend.CloudVmRayBackend()
+        handle = self._make_handle()
+        # Use follow=False so the assertion does not depend on tail -f
+        # polling behavior, while still exercising the resolve + guard path.
+        cmd = self._capture_tail_cmd(backend,
+                                     handle,
+                                     job_id=5,
+                                     follow=False,
+                                     tail=0)
+        cmd = cmd.replace('~/sky_logs', str(tmp_path))
+        proc = subprocess.run(['bash', '-c', cmd],
+                              capture_output=True,
+                              text=True,
+                              timeout=10)
+        assert proc.returncode == 0, (
+            f'Present log must succeed. rc={proc.returncode} '
+            f'stderr={proc.stderr}')
+        assert 'line1' in proc.stdout
