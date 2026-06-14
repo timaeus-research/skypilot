@@ -289,6 +289,24 @@ def test_get_dashboard_url():
         server_url='http://example.com') == 'http://example.com/dashboard'
 
 
+def test_get_server_url_reads_endpoint_env_var():
+    """get_server_url() must honor the SKYPILOT_API_SERVER_ENDPOINT env var.
+
+    Regression test: a refactor once dropped the env-var read, which
+    silently misrouted env-var-configured remote clients to localhost.
+    The env var is a documented way to point the client at a remote
+    API server (and is injected by jobs/client/sdk.py for tasks with
+    api_server_access).
+    """
+    from sky.skylet import constants
+    common.get_server_url.cache_clear()
+    with mock.patch.dict(
+            os.environ,
+        {constants.SKY_API_SERVER_URL_ENV_VAR: 'https://sky.example.com/'}):
+        assert common.get_server_url() == 'https://sky.example.com'
+    common.get_server_url.cache_clear()
+
+
 def test_cookies_get_no_file(monkeypatch):
     """Test getting cookies from local file."""
 
