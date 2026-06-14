@@ -199,11 +199,12 @@ class TestCheckInstanceFitsWithGpuPartitionMap:
            return_value=None)
     @patch('sky.provision.slurm.utils.get_cluster_default_partition')
     @patch('sky.provision.slurm.utils.slurm.SlurmClient')
-    @patch('sky.provision.slurm.utils.SSHConfig.from_path')
+    @patch('sky.provision.slurm.utils.get_slurm_ssh_config')
     def test_check_instance_fits_with_map(
-            self, mock_ssh_config, mock_slurm_client, mock_default_partition,
-            mock_kv_cache, mock_get_effective, nodes, instance_type, partition,
-            gpu_partition_map, expected_fits, reason_contains):
+            self, mock_get_ssh_config, mock_slurm_client,
+            mock_default_partition, mock_kv_cache, mock_get_effective, nodes,
+            instance_type, partition, gpu_partition_map, expected_fits,
+            reason_contains):
         """Test check_instance_fits with gpu_partition_map configured."""
         mock_default_partition.return_value = 'default'
         mock_ssh_config_obj = mock.MagicMock()
@@ -213,7 +214,7 @@ class TestCheckInstanceFitsWithGpuPartitionMap:
             'user': 'slurm',
             'identityfile': ['/home/user/.ssh/id_rsa'],
         }
-        mock_ssh_config.return_value = mock_ssh_config_obj
+        mock_get_ssh_config.return_value = mock_ssh_config_obj
 
         mock_slurm_client_instance = mock.MagicMock()
         mock_slurm_client_instance.info_nodes.return_value = nodes
@@ -705,16 +706,23 @@ class TestSbatchOptionsPrecedence:
         config_path = tmp_path / 'config.yaml'
         config_path.write_text(yaml_utils.dump_yaml_str(skypilot_config_dict))
 
-        # Point config loading at our tmp file and reload.
+        # Point config loading at our tmp file and reload. reload_config()
+        # honors the SKYPILOT_CONFIG env var ahead of _GLOBAL_CONFIG_PATH,
+        # so we must set it here too; otherwise an externally-set
+        # SKYPILOT_CONFIG (e.g. in CI) shadows our tmp file and the merge
+        # under test reads an empty config.
         saved_global = skypilot_config._GLOBAL_CONFIG_PATH
         saved_project = skypilot_config._PROJECT_CONFIG_PATH
         saved_ctx = skypilot_config._global_config_context
+        saved_env = os.environ.get(skypilot_config.ENV_VAR_SKYPILOT_CONFIG)
         try:
             skypilot_config._GLOBAL_CONFIG_PATH = str(config_path)
             skypilot_config._PROJECT_CONFIG_PATH = str(tmp_path /
                                                        'nonexistent.yaml')
             skypilot_config._global_config_context = (
                 skypilot_config.ConfigContext())
+            os.environ[skypilot_config.ENV_VAR_SKYPILOT_CONFIG] = str(
+                config_path)
             skypilot_config.reload_config()
 
             cloud = slurm_cloud.Slurm()
@@ -759,6 +767,10 @@ class TestSbatchOptionsPrecedence:
             skypilot_config._GLOBAL_CONFIG_PATH = saved_global
             skypilot_config._PROJECT_CONFIG_PATH = saved_project
             skypilot_config._global_config_context = saved_ctx
+            if saved_env is None:
+                os.environ.pop(skypilot_config.ENV_VAR_SKYPILOT_CONFIG, None)
+            else:
+                os.environ[skypilot_config.ENV_VAR_SKYPILOT_CONFIG] = saved_env
 
     def test_global_only(self, tmp_path):
         """Level 1: Only global sbatch_options set."""
@@ -1076,7 +1088,7 @@ class TestProvisionTimeoutPassthrough:
             120,
             'gpu',
             mock.ANY,
-            poll_interval=10,
+            poll_interval=slurm_instance._DEFAULT_POLL_INTERVAL_SECONDS,
             sbatch_log_dir=mock.ANY,
         )
         # get_job_nodes should be called without wait params
@@ -1154,7 +1166,7 @@ class TestProvisionTimeoutPassthrough:
             120,
             'gpu',
             mock.ANY,
-            poll_interval=10,
+            poll_interval=slurm_instance._DEFAULT_POLL_INTERVAL_SECONDS,
             sbatch_log_dir=mock.ANY,
         )
         # get_job_nodes should be called without wait params
