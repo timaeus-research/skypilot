@@ -394,7 +394,9 @@ class TestTerminateInstances:
         # Old job is terminal (FAILED), new job is RUNNING.
         mock_client.query_jobs.return_value = [
             JobInfo(job_id='12345', state='FAILED', reason=None, nodelist=None),
-            JobInfo(job_id='12346', state='RUNNING', reason=None,
+            JobInfo(job_id='12346',
+                    state='RUNNING',
+                    reason=None,
                     nodelist='node1'),
         ]
 
@@ -434,7 +436,9 @@ class TestTerminateInstances:
             SlurmClient.job_tracker(mock_client, name, **kw))
         mock_client.query_jobs.return_value = [
             JobInfo(job_id='12345', state='FAILED', reason=None, nodelist=None),
-            JobInfo(job_id='12346', state='COMPLETED', reason=None,
+            JobInfo(job_id='12346',
+                    state='COMPLETED',
+                    reason=None,
                     nodelist=None),
         ]
 
@@ -491,9 +495,13 @@ class TestGetClusterInfo:
         mock_client.job_tracker.side_effect = lambda name, **kw: (
             SlurmClient.job_tracker(mock_client, name, **kw))
         mock_client.query_jobs.return_value = [
-            JobInfo(job_id='12345', state='RUNNING', reason=None,
+            JobInfo(job_id='12345',
+                    state='RUNNING',
+                    reason=None,
                     nodelist='node1'),
-            JobInfo(job_id='12346', state='RUNNING', reason=None,
+            JobInfo(job_id='12346',
+                    state='RUNNING',
+                    reason=None,
                     nodelist='node2'),
         ]
         # The newest job (highest ID) should be the one whose nodes are used.
@@ -530,7 +538,9 @@ class TestGetClusterInfo:
             SlurmClient.job_tracker(mock_client, name, **kw))
         mock_client.query_jobs.return_value = [
             JobInfo(job_id='12346', state='FAILED', reason=None, nodelist=None),
-            JobInfo(job_id='12345', state='RUNNING', reason=None,
+            JobInfo(job_id='12345',
+                    state='RUNNING',
+                    reason=None,
                     nodelist='node1'),
         ]
         mock_client.get_job_nodes.return_value = (['node1'], ['10.0.0.1'])

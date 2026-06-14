@@ -755,8 +755,7 @@ def test_warmup_control_master_degrades_on_lock_timeout() -> None:
     with mock.patch.object(command_runner.filelock,
                            'FileLock',
                            return_value=lock) as mock_filelock:
-        with mock.patch.object(command_runner.subprocess,
-                               'run') as mock_run:
+        with mock.patch.object(command_runner.subprocess, 'run') as mock_run:
             # Should not raise.
             runner.warmup_control_master()
 
