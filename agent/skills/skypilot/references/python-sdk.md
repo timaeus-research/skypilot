@@ -1334,6 +1334,23 @@ Gets the real-time Slurm GPU availability.
 **Returns:**
     The request ID of the Slurm GPU availability request.
 
+### `sky.setup_slurm_ssh`
+
+```python
+sky.setup_slurm_ssh() -> None
+```
+
+Persist Slurm SSH credentials on the remote API server.
+
+Reads ~/.sky/slurm/config locally, extracts the SSH key/cert/user/proxy,
+and sends them to the API server so all subsequent Slurm operations work
+without re-sending credentials.
+
+**Raises:**
+    FileNotFoundError: If ~/.sky/slurm/config does not exist.
+    ValueError: If no skypilot_* SSH key is configured.
+    RuntimeError: If the API server rejects the request.
+
 ### `sky.slurm_node_info`
 
 ```python
