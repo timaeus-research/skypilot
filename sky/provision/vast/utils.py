@@ -7,19 +7,12 @@
 """Vast library wrapper for SkyPilot."""
 from pathlib import Path
 import shlex
-import time
 from typing import Any, Dict, List, Optional
 
 from sky import sky_logging
 from sky.adaptors import vast
-from sky.utils import locks
 
 logger = sky_logging.init_logger(__name__)
-
-# Cross-process lock for the search+buy critical section.  Prevents
-# concurrent pool worker processes from purchasing the same Vast offer
-# before it is removed from the search results.
-_launch_lock = locks.get_lock('vast-launch')
 
 
 def list_instances() -> Dict[str, Dict[str, Any]]:
@@ -53,8 +46,7 @@ def launch(name: str,
            private_docker_registry: Optional[bool] = None,
            login: Optional[str] = None,
            create_instance_kwargs: Optional[Dict[str, Any]] = None,
-           ssh_public_key: Optional[str] = None,
-           post_launch_delay: float = 1) -> str:
+           ssh_public_key: Optional[str] = None) -> str:
     """Launches an instance with the given parameters.
 
     Converts the instance_type to the Vast GPU name, finds the specs for the
@@ -142,14 +134,22 @@ def launch(name: str,
         query.append('hosting_type>=1')
     query_str = ' '.join(query)
 
+    instance_list = vast.vast().search_offers(query=query_str)
+
+    if isinstance(instance_list, int) or len(instance_list) == 0:
+        raise RuntimeError('Failed to create instances, could not find an '
+                           'offer that satisfies the requirements '
+                           f'"{query_str}".')
+
+    instance_touse = instance_list[0]
+
     # Start with user-provided kwargs as the base
     launch_params: Dict[str, Any] = dict(create_instance_kwargs or {})
     # Remove None values to avoid overriding defaults
     launch_params = {k: v for k, v in launch_params.items() if v is not None}
 
-    # Required skypilot parameters.
-    # Note: 'id' and (for preemptible) 'price' are filled in later inside
-    # the search+buy lock, since instance_touse is computed there.
+    # Required skypilot parameters
+    launch_params['id'] = instance_touse['id']
     # Use user's label if provided, otherwise use skypilot name
     if 'label' not in launch_params:
         launch_params['label'] = name
@@ -180,12 +180,12 @@ def launch(name: str,
             'Private docker registry requested but no login credentials '
             'were provided.')
 
-    # Handle price/bid_price - user can override.
-    # Vast.ai SDK uses 'price' since SDK v6+; normalize bid_price for compat.
-    # The preemptible default from min_bid is set later inside the search+buy
-    # lock, since instance_touse is computed there.
+    # Handle price/bid_price - user can override
+    # Vast.ai SDK uses 'price' since SDK v6+; normalize bid_price for compat
     if 'bid_price' in launch_params:
         launch_params['price'] = launch_params.pop('bid_price')
+    if 'price' not in launch_params and preemptible:
+        launch_params['price'] = instance_touse.get('min_bid')
 
     # Handle onstart_cmd - read from file if onstart path provided
     user_onstart_cmd = launch_params.pop('onstart_cmd', None)
@@ -251,25 +251,7 @@ def launch(name: str,
                 env_dict[match.group(1)] = match.group(2)
     launch_params['env'] = env_dict
 
-    # Lock the search+buy critical section so concurrent workers cannot
-    # purchase the same offer before it disappears from search results.
-    with _launch_lock:
-        instance_list = vast.vast().search_offers(query=query_str)
-
-        if isinstance(instance_list, int) or len(instance_list) == 0:
-            raise RuntimeError('Failed to create instances, could not find an '
-                               'offer that satisfies the requirements '
-                               f'"{query_str}".')
-
-        instance_touse = instance_list[0]
-        launch_params['id'] = instance_touse['id']
-        if 'price' not in launch_params and preemptible:
-            launch_params['price'] = instance_touse.get('min_bid')
-
-        new_instance_contract = vast.vast().create_instance(**launch_params)
-        # Give the Vast API time to remove the purchased offer from
-        # search results before the next worker searches.
-        time.sleep(post_launch_delay)
+    new_instance_contract = vast.vast().create_instance(**launch_params)
 
     new_instance = vast.vast().show_instance(
         id=new_instance_contract['new_contract'])
