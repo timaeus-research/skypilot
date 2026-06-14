@@ -1836,6 +1836,9 @@ class TestRequestBodyAllowlistCoverage:
         # Recipe content: YAML content similar to tasks
         'sky.recipes.create',
         'sky.recipes.update',
+        # Slurm SSH setup: request body carries SSH private keys/certs, which
+        # must never be written to a debug dump.
+        'sky.setup_slurm_ssh',
     }
 
     def test_all_request_names_covered(self):

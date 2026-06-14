@@ -54,7 +54,8 @@ MIN_LAUNCH_CREDENTIALS_API_VERSION = 50
 MIN_BATCH_REPLICA_INFO_VERSION = 3
 
 # Minimum server API version required for sky setup-slurm-ssh.
-MIN_SETUP_SLURM_SSH_API_VERSION = 50
+# The setup_slurm_ssh endpoint first exists at API_VERSION 51.
+MIN_SETUP_SLURM_SSH_API_VERSION = 51
 
 # Prefix for API request names.
 REQUEST_NAME_PREFIX = 'sky.'

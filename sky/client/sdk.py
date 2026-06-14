@@ -248,6 +248,8 @@ def check(
 
 @usage_lib.entrypoint
 @server_common.check_server_healthy_or_start
+@versions.minimal_api_version(
+    server_constants.MIN_SETUP_SLURM_SSH_API_VERSION)
 @annotations.client_api
 def setup_slurm_ssh() -> None:
     """Persist Slurm SSH credentials on the remote API server.
