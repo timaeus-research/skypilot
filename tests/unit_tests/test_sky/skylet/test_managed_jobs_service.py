@@ -152,7 +152,17 @@ def _seed_test_jobs(_mock_managed_jobs_db_conn, _mock_global_user_state_db):
             'job_id4': job_id4,
         }
 
-    return asyncio.get_event_loop().run_until_complete(create_job_states())
+    # Use a self-contained event loop rather than asyncio.get_event_loop():
+    # on Python 3.10+ the latter raises "no current event loop" when the
+    # thread's current-loop slot is None, which happens after a
+    # pytest-asyncio test runs earlier in the same xdist worker and restores
+    # the slot to None on teardown. new_event_loop() neither relies on nor
+    # mutates the thread's current-loop slot.
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(create_job_states())
+    finally:
+        loop.close()
 
 
 class TestGetVersion:

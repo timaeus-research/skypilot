@@ -1,26 +1,26 @@
-import copy
 import functools
 import getpass
 import hashlib
 import io
-import json
-import multiprocessing
 import os
 import pathlib
 import selectors
 import shlex
-import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
-import threading
 import time
 from typing import Dict, List, Optional, Tuple, Union
 
 import colorama
-
+import copy
+import json
+import multiprocessing
+import signal
+import threading
 from sky.backends import backend_utils
+
 from sky.skylet import autostop_lib
 from sky.skylet import constants
 from sky.skylet import job_lib
@@ -639,7 +639,15 @@ if script or True:
 
         # --overlap as we have already secured allocation with the srun for the run section,
         # and otherwise this srun would get blocked and deadlock.
-        setup_flags = f'--overlap --nodes=1'
+        # --network=no_vni: setup doesn't need high-speed
+        # interconnect. On Cray Slingshot, an --overlap step
+        # launched while an --exclusive parent step is holding
+        # the allocation cannot allocate its own VNI and fails
+        # with "Error configuring interconnect" before the task
+        # runs. Skipping VNI allocation sidesteps the conflict.
+        # The flag is parsed by the switch/hpe_slingshot plugin
+        # and ignored by switch/none on non-Slingshot systems.
+        setup_flags = f'--overlap --network=no_vni --nodes=1'
         setup_srun, setup_cleanup = build_task_runner_cmd(
             'pip install torch', setup_flags, '/sky/logs', {'SKYPILOT_TASK_ID': 'sky-2024-11-17-00-00-00-000001-cluster-2', 'MODEL_NAME': 'resnet50', 'SKYPILOT_NUM_NODES': '1'},
             is_setup=True
