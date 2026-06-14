@@ -4812,13 +4812,24 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
             # Log dir is ~/sky_logs/{job_id}-{name}/ but we don't know
             # the name, so use a glob. Resolve job_id=None to latest.
             log_dir = constants.SKY_LOGS_DIRECTORY
+            # Resolve the concrete run.log path on the login node. We can't
+            # query the skylet job DB from here (its gRPC port is only
+            # reachable inside the container), so fall back to the on-NFS
+            # log directory layout. When job_id is None we pick the most
+            # recently modified log dir. In both cases the resolution must
+            # FAIL LOUDLY (nonzero exit) when no log file is found, so a
+            # missing log is never reported as a clean success.
             if job_id is None:
-                # Find the latest log dir by modification time.
-                find_latest = (f'ls -td {log_dir}/*/ 2>/dev/null '
-                               f'| head -1')
-                log_glob = f'$({find_latest})/run.log'
+                # Pick the latest log dir by modification time. If no dir
+                # matches, ``ls -td`` prints nothing and head -1 is empty,
+                # so log_file becomes the bare "run.log"; the [ ! -f ]
+                # guard below then makes the command fail.
+                resolve_log = (f'log_file="$(ls -td {log_dir}/*/ 2>/dev/null | '
+                               f'head -1)run.log"')
             else:
-                log_glob = f'{log_dir}/{job_id}-*/run.log'
+                resolve_log = (
+                    f'log_file="$(ls -t {log_dir}/{job_id}-*/run.log '
+                    f'2>/dev/null | head -1)"')
             # Build tail command. When following, watch for the
             # job-done sentinel that the driver appends to run.log
             # on exit. We can't use gRPC TailLogs because the
@@ -4829,12 +4840,36 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                 tail_parts.extend(['-n', str(tail)])
             if follow:
                 tail_parts.append('-f')
-            tail_cmd = f'{" ".join(tail_parts)} {log_glob} 2>/dev/null'
+            # Use "$log_file" (resolved above) instead of a raw glob so a
+            # missing/empty match makes tail exit nonzero.
+            tail_pipeline = f'{" ".join(tail_parts)} "$log_file" 2>/dev/null'
             if follow:
                 # Pipe through sed to stop after the sentinel line.
                 sentinel = constants.SKY_JOB_DONE_SENTINEL
                 sed_script = f'/{sentinel}/q;p'
-                tail_cmd += f' | sed -n {shlex.quote(sed_script)}'
+                tail_pipeline += f' | sed -n {shlex.quote(sed_script)}'
+                # A shell pipeline's exit code is its LAST stage (sed),
+                # which exits 0 even if tail failed on a missing/empty log
+                # or the stream died -> 0 == JobExitCode.SUCCEEDED, which
+                # would silently truncate streaming and mask SSH/log
+                # errors as clean success. Capture tail's own exit code
+                # via ${PIPESTATUS[0]} and propagate it, except for SIGPIPE
+                # (141): that is the expected outcome of a clean
+                # sentinel-triggered ``sed q`` closing the pipe, so it
+                # counts as success.
+                tail_cmd = (f'{tail_pipeline}; __tail_ec=${{PIPESTATUS[0]}}; '
+                            f'if [ "$__tail_ec" -eq 141 ]; then exit 0; fi; '
+                            f'exit "$__tail_ec"')
+            else:
+                # No pipe: tail's exit code is already the command's exit
+                # code, so just propagate it directly.
+                tail_cmd = tail_pipeline
+            # Fail before tailing if no concrete log file was resolved.
+            tail_cmd = (f'{resolve_log}; '
+                        f'if [ -z "$log_file" ] || [ ! -f "$log_file" ]; then '
+                        f'echo "No log file found for job in {log_dir}" >&2; '
+                        f'exit {int(exceptions.JobExitCode.FAILED)}; fi; '
+                        f'{tail_cmd}')
             if threading.current_thread() is threading.main_thread():
                 signal.signal(signal.SIGINT, backend_utils.interrupt_handler)
                 signal.signal(signal.SIGTSTP, backend_utils.stop_handler)
