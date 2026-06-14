@@ -18,8 +18,6 @@ assert the env reaches both ends:
   * ``_sbatch_keep_alive_block`` sources that env file before
     ``attempt_skylet``.
 """
-from unittest import mock
-
 from sky.provision import common
 from sky.provision import instance_setup
 from sky.provision.slurm import instance as slurm_instance
