@@ -158,17 +158,18 @@ def list_accelerators_realtime(
 
     if not slurm_nodes_info:
         # Customize error message based on filters
-        err_msg = 'No matching GPU nodes found in the Slurm cluster'
+        err_msg = ('No GPU nodes found in Slurm cluster(s) '
+                   f'{clusters_to_query!r}. This may indicate an SSH/auth '
+                   'failure (e.g. expired credentials) or no GPU nodes '
+                   'in the cluster.')
         filters_applied = []
         if name_filter:
             filters_applied.append(f'gpu_name={name_filter!r}')
         if quantity_filter:
             filters_applied.append(f'quantity>={quantity_filter}')
         if filters_applied:
-            err_msg += f' with filters ({", ".join(filters_applied)})'
-        err_msg += '.'
-        logger.error(
-            err_msg)  # Log as error as it indicates no usable resources found
+            err_msg += f' Filters applied: ({", ".join(filters_applied)}).'
+        logger.error(err_msg)
         raise ValueError(err_msg)
 
     # Aggregate results into the required format
@@ -183,13 +184,16 @@ def list_accelerators_realtime(
         node_free_gpus = node_info['free_gpus']
         partition = node_info['partition']
 
+        # Skip nodes with untyped GRES — these are routed via
+        # gpu_partition_map config and do not appear in the catalog.
+        if gpu_type is None:
+            continue
+
         # Apply name filter to the determined GPU type
         regex_flags = 0 if case_sensitive else re.IGNORECASE
-        if name_filter:
-            if gpu_type is None:
-                continue
-            if not re.match(name_filter, gpu_type, flags=regex_flags):
-                continue
+        if name_filter and not re.match(
+                name_filter, gpu_type, flags=regex_flags):
+            continue
 
         # Apply quantity filter (total GPUs on node must meet this)
         if quantity_filter and node_total_gpus < quantity_filter:
@@ -298,8 +302,8 @@ def get_hourly_cost(instance_type: str,
     instance = slurm_utils.SlurmInstanceType.from_instance_type(instance_type)
     return common.get_hourly_cost_from_pricing(
         _get_pricing(region, zone),
-        cpus=instance.cpus,
-        memory=instance.memory,
+        cpus=instance.cpus or 0,
+        memory=instance.memory or 0,
         accelerator_name=instance.accelerator_type,
         accelerator_count=instance.accelerator_count,
     )

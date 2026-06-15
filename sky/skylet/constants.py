@@ -25,6 +25,7 @@ SKY_CLUSTER_NAME_ENV_VAR_KEY = 'SKY_CLUSTER_NAME'
 # these are artifacts that users can access, and having
 # them be in $HOME makes it more convenient.
 SKY_LOGS_DIRECTORY = '~/sky_logs'
+SKY_JOB_DONE_SENTINEL = 'SKYPILOT_JOB_DONE'
 SKY_REMOTE_WORKDIR = '~/sky_workdir'
 SKY_TEMPLATES_DIRECTORY = '~/sky_templates'
 SKY_IGNORE_FILE = '.skyignore'
@@ -107,6 +108,7 @@ SKY_UV_INSTALL_DIR = '"$HOME/.local/bin"'
 # UV_LINK_MODE=copy avoids a uv >=0.10.5 bug where clone/reflink mode
 # strips execute permissions on XFS filesystems, breaking Ray binaries.
 SKY_UV_CMD = ('UV_LINK_MODE=copy UV_SYSTEM_PYTHON=false '
+              f'UV_PYTHON_INSTALL_DIR={SKY_RUNTIME_DIR}/.uv/python '
               f'{SKY_UNSET_PYTHONPATH_AND_SET_CWD} {SKY_UV_INSTALL_DIR}/uv')
 # This won't reinstall uv if it's already installed, so it's safe to re-run.
 SKY_UV_INSTALL_CMD = (f'{SKY_UV_CMD} -V >/dev/null 2>&1 || '
@@ -711,6 +713,20 @@ X86_64_ARCH = 'x86_64'
 # Slurm marker file for proctrack type detection.
 # Used by the executor to conditionally apply multi-node barrier.
 SLURM_PROCTRACK_TYPE_FILE = '.sky_proctrack_type'
+
+# Signal file touched by start_skylet_on_head_node to tell the sbatch
+# script to start the Skylet. Used on proctrack/cgroup systems where
+# the Skylet must be launched from the batch step's cgroup to survive.
+SLURM_SKYLET_START_SIGNAL = '.sky_start_skylet'
+
+# Env file written by start_skylet_on_head_node alongside the start
+# signal, holding the heartbeat/usage exports (SKYPILOT_HEARTBEAT_* and
+# SKYPILOT_USAGE_RUN_ID). The batch-step Skylet launcher sources it so
+# the Skylet's heartbeat carries the same cloud/region/zone/gpu/user/
+# usage-run-id context as the non-podman-hpc path. Lives in the runtime
+# dir (in-container HOME=/root), which the host batch step reads via
+# SKY_RUNTIME_DIR.
+SLURM_SKYLET_ENV_FILE = '.sky_skylet_env'
 
 SSH_DISABLE_LATENCY_MEASUREMENT_ENV_VAR = (
     f'{SKYPILOT_ENV_VAR_PREFIX}SSH_DISABLE_LATENCY_MEASUREMENT')

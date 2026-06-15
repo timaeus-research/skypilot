@@ -723,3 +723,42 @@ class TestProxyJumpToProxyCommand:
                 port_forward=None,
                 connect_timeout=None,
             )
+
+
+def test_warmup_control_master_degrades_on_lock_timeout() -> None:
+    """A filelock.Timeout from the warmup lock must not propagate.
+
+    The ControlMaster warmup is a best-effort optimization shared across all
+    runners targeting the same host. Under contention the shared lock may not
+    be acquired within the timeout; warmup_control_master must degrade
+    gracefully (log a warning and return) rather than aborting the caller
+    (e.g. SlurmClient.__init__).
+    """
+    user_hash = common_utils.get_user_hash()
+    key_path, _, _ = auth_utils.get_ssh_key_and_lock_path(user_hash)
+    runner = command_runner.SSHCommandRunner(
+        node=('10.0.0.5', 22),
+        ssh_user='ubuntu',
+        ssh_private_key=os.path.expanduser(key_path),
+        force_control_master=True,
+    )
+    # Ensure we reach the lock-acquire path regardless of the environment's
+    # ControlMaster default.
+    runner.disable_control_master = False
+    assert runner.ssh_control_name is not None
+
+    # FileLock(...) returns a lock whose context manager raises Timeout on
+    # acquire, mirroring contention where the lock cannot be acquired in time.
+    lock = mock.MagicMock()
+    lock.__enter__.side_effect = command_runner.filelock.Timeout('lock_path')
+
+    with mock.patch.object(command_runner.filelock,
+                           'FileLock',
+                           return_value=lock) as mock_filelock:
+        with mock.patch.object(command_runner.subprocess, 'run') as mock_run:
+            # Should not raise.
+            runner.warmup_control_master()
+
+    mock_filelock.assert_called_once()
+    # We bailed out before attempting to start the ssh master.
+    mock_run.assert_not_called()

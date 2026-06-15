@@ -147,6 +147,44 @@ class BasePayload(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(extra='ignore')
 
 
+class SlurmHostCredentials(pydantic.BaseModel):
+    """Per-host SSH credentials for a Slurm cluster."""
+    hostname: str
+    ssh_user: str
+    certificate_content: Optional[str] = None
+    proxy_jump: Optional[str] = None
+    container_runtime: Optional[str] = None
+    # The actual hostname to connect to (resolved from system SSH config).
+    # If None, the hostname field is used as-is.
+    resolved_hostname: Optional[str] = None
+
+
+class SetupSlurmSshBody(BasePayload):
+    """Payload for the sky setup-slurm-ssh endpoint.
+
+    Sent by the client after reading the local ~/.sky/slurm/config.
+    The server persists the key/cert to per-user storage so all
+    subsequent Slurm operations work without re-sending credentials.
+    """
+    env_vars: Dict[str, str] = {}
+    private_key_content: str
+    # Per-host credentials (new multi-host path).
+    hosts: List[SlurmHostCredentials] = []
+    cert_expires_at: Optional[float] = None
+    # Legacy single-host fields (backward compat with old clients).
+    certificate_content: Optional[str] = None
+    ssh_user: Optional[str] = None
+    proxy_jump: Optional[str] = None
+
+    def __init__(self, **data):
+        data['env_vars'] = data.get('env_vars', request_body_env_vars())
+        super().__init__(**data)
+
+    @property
+    def user_hash(self) -> Optional[str]:
+        return self.env_vars.get(constants.USER_ID_ENV_VAR)
+
+
 class RequestBody(BasePayload):
     """The request body for the SkyPilot API."""
     env_vars: Dict[str, str] = {}

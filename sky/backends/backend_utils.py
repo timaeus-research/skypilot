@@ -936,8 +936,12 @@ def write_cluster_config(
     if to_provision.labels:
         labels.update(to_provision.labels)
 
+    # Slurm doesn't need conda — uv brings its own managed Python 3.10
+    # (UV_PYTHON_PREFERENCE=only-managed in the Slurm template). Conda is
+    # only useful if user task setup/run commands want `conda activate`.
+    install_conda_default = not isinstance(to_provision.cloud, clouds.Slurm)
     install_conda = skypilot_config.get_nested(('provision', 'install_conda'),
-                                               True)
+                                               install_conda_default)
 
     # We disable conda auto-activation if the user has specified a docker image
     # to use, which is likely to already have a conda environment activated.

@@ -213,6 +213,17 @@ def _write_ssh_config_for_cluster(handle: Any, credentials: Dict[str, Any],
                          f'{handle.cluster_name} '
                          f'slurm-job-ssh-proxy %w')
         credentials['ssh_proxy_command'] = proxy_command
+        # For podman-hpc, the container runs as root (fakeroot)
+        # but the template sets ssh_user to the host user for
+        # file ownership/rsync. The host user doesn't exist in
+        # the container's /etc/passwd, so Dropbear needs root.
+        # (Pyxis already uses root via the template.)
+        container_runtime = (
+            handle.cached_cluster_info.provider_config.get('container_runtime')
+            if handle.cached_cluster_info and
+            handle.cached_cluster_info.provider_config else None)
+        if container_runtime == 'podman-hpc':
+            credentials['ssh_user'] = 'root'
 
     cluster_utils.SSHConfigHelper.add_cluster(
         handle.cluster_name,
@@ -3880,6 +3891,36 @@ def check(infra_list: Tuple[str],
         click.echo(
             click.style(f'Using SkyPilot API server: {api_server_url}',
                         fg='green'))
+
+
+@cli.command(cls=_DocumentedCodeCommand, name='setup-slurm-ssh')
+@flags.config_option(expose_value=False)
+@usage_lib.entrypoint
+def setup_slurm_ssh():
+    # pylint: disable=line-too-long
+    """Persist Slurm SSH credentials on the remote API server.
+
+    Reads your local ~/.sky/slurm/config, extracts the SSH key, certificate,
+    user, and proxy jump settings, then sends them to the API server. After
+    this, all Slurm operations (launch, exec, down, etc.) work without
+    re-sending credentials.
+
+    Prerequisites:
+
+    \b
+    1. A dedicated SSH key: ssh-keygen -t ed25519 -f ~/.ssh/skypilot_slurm
+    2. A Slurm SSH config at ~/.sky/slurm/config with IdentityFile pointing
+       to the key above.
+
+    Examples:
+
+    .. code-block:: bash
+
+      # Set up Slurm SSH credentials on the API server.
+      sky setup-slurm-ssh
+    """
+    # pylint: enable=line-too-long
+    sdk.setup_slurm_ssh()
 
 
 @cli.command()

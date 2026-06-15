@@ -1,4 +1,5 @@
 """Runner for commands to be executed on the cluster."""
+import datetime
 import enum
 import fcntl
 import hashlib
@@ -20,6 +21,7 @@ from typing import (Any, Callable, Dict, Iterable, List, Optional, Tuple, Type,
 import uuid
 
 import colorama
+import filelock
 
 from sky import exceptions
 from sky import sky_logging
@@ -68,6 +70,15 @@ RSYNC_NO_OWNER_NO_GROUP_OPTION = '--no-owner --no-group'
 _HASH_MAX_LENGTH = 10
 _DEFAULT_CONNECT_TIMEOUT = 30
 
+# Bound on how long we wait to acquire the ControlMaster warmup lock. The
+# warmup is a best-effort optimization, so on timeout we degrade gracefully
+# instead of failing the operation.
+_WARMUP_LOCK_TIMEOUT = 30
+# Bound on the background `ssh -fN` warmup subprocess. Without this a hung
+# connect could pin the warmup lock for the full lock-acquire window and
+# starve concurrent waiters.
+_WARMUP_SSH_TIMEOUT = 20
+
 DEFAULT_SSH_CONTROL_NAME = '__default__'
 
 # SSH authentication failure patterns to detect when interactive auth retry
@@ -89,6 +100,50 @@ def _ssh_control_path(ssh_control_filename: Optional[str]) -> Optional[str]:
     path = f'/tmp/skypilot_ssh_{user_hash}/{ssh_control_filename}'
     os.makedirs(path, exist_ok=True)
     return path
+
+
+def _check_ssh_certificate_expiry(cert_path: str) -> None:
+    """Check if an SSH certificate has expired.
+
+    Parses the certificate with ssh-keygen -L and checks the
+    'Valid:' line for the expiry timestamp. Raises
+    SSHCertificateExpiredError if the certificate has expired.
+    """
+    expanded = os.path.expanduser(cert_path)
+    if not os.path.exists(expanded):
+        return  # Missing cert will fail at SSH time with a clear error.
+    try:
+        result = subprocess.run(  # pylint: disable=subprocess-run-check
+            ['ssh-keygen', '-L', '-f', expanded],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode != 0:
+            return
+        # Parse "Valid: from YYYY-MM-DDTHH:MM:SS to YYYY-MM-DDTHH:MM:SS"
+        for line in result.stdout.splitlines():
+            line = line.strip()
+            if line.startswith('Valid:') and ' to ' in line:
+                to_str = line.split(' to ')[-1].strip()
+                if to_str == 'forever':
+                    return
+                try:
+                    expiry = datetime.datetime.fromisoformat(to_str)
+                except ValueError:
+                    try:
+                        expiry = datetime.datetime.strptime(
+                            to_str, '%Y-%m-%dT%H:%M:%S')
+                    except ValueError:
+                        return  # Can't parse, let SSH handle it.
+                if expiry < datetime.datetime.now():
+                    raise exceptions.SSHCertificateExpiredError(
+                        f'SSH certificate {cert_path} expired at '
+                        f'{to_str}. Please renew your certificate '
+                        f'(e.g., run sky setup-slurm-ssh).')
+                return
+    except (OSError, subprocess.TimeoutExpired):
+        pass  # ssh-keygen not available; let SSH handle it.
 
 
 def _is_skypilot_managed_key(key_path: str) -> bool:
@@ -113,8 +168,11 @@ ALIAS_SUDO_TO_EMPTY_FOR_ROOT_CMD = (
     '{ [ "$(whoami)" == "root" ] && function sudo() { "$@"; } || true; }')
 
 
-def _proxyjump_to_proxycommand(proxy_jump: str,
-                               ssh_log_file: Optional[str] = None) -> str:
+def proxyjump_to_proxycommand(
+        proxy_jump: str,
+        ssh_log_file: Optional[str] = None,
+        ssh_private_key: Optional[str] = None,
+        ssh_certificate_file: Optional[str] = None) -> str:
     """Convert ProxyJump spec to an equivalent implicit ProxyCommand.
 
     This mirrors OpenSSH's behavior when converting ProxyJump to ProxyCommand:
@@ -187,12 +245,19 @@ def _proxyjump_to_proxycommand(proxy_jump: str,
         cmd += ['-l', user]
     if port is not None:
         cmd += ['-p', str(port)]
+    if ssh_private_key is not None:
+        cmd += ['-i', ssh_private_key]
+    if ssh_certificate_file is not None:
+        cmd += ['-o', f'CertificateFile={ssh_certificate_file}']
     # Redirect stderr to /dev/null to avoid hanging.
     # The ProxyCommand inherits the parent ssh's stderr pipe.
     # Without this, the tunnel might hold the pipe open, causing
     # log_lib.process_subprocess_stream() to hang waiting for stderr EOF.
     # Anyways only stdin and stdout is used for -W host:port.
-    cmd += ['-W', '\'[%h]:%p\'', host, '2>/dev/null']
+    cmd += [
+        '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
+        '-W', '\'[%h]:%p\'', host, '2>/dev/null'
+    ]
 
     return ' '.join(cmd)
 
@@ -207,9 +272,11 @@ def ssh_options_list(
     connect_timeout: Optional[int] = None,
     port: int = 22,
     disable_control_master: Optional[bool] = False,
+    force_control_master: bool = False,
     escape_percent_expand: bool = False,
     ssh_log_file: Optional[str] = None,
     disable_identities_only: bool = False,
+    ssh_certificate_file: Optional[str] = None,
 ) -> List[str]:
     """Returns a list of sane options for 'ssh'."""
     if connect_timeout is None:
@@ -260,9 +327,10 @@ def ssh_options_list(
     #
     # Similarly for ssh_proxy_jump, where we've also observed flakiness that may
     # occassionally cause ssh to error with exit code 255.
-    if (ssh_control_name is not None and docker_ssh_proxy_command is None and
-            ssh_proxy_command is None and ssh_proxy_jump is None and
-            not disable_control_master):
+    if (ssh_control_name is not None and not disable_control_master and
+        (force_control_master or
+         (docker_ssh_proxy_command is None and ssh_proxy_command is None and
+          ssh_proxy_jump is None))):
         control_path = f'{_ssh_control_path(ssh_control_name)}/%C'
         if escape_percent_expand:
             control_path = control_path.replace('%', '%%')
@@ -277,6 +345,9 @@ def ssh_options_list(
         '-i',
         ssh_private_key,
     ] if ssh_private_key is not None else []
+
+    if ssh_certificate_file is not None:
+        arg_dict['CertificateFile'] = ssh_certificate_file
 
     if docker_ssh_proxy_command is not None:
         logger.debug(f'--- Docker SSH Proxy: {docker_ssh_proxy_command} ---')
@@ -295,13 +366,15 @@ def ssh_options_list(
             'ProxyCommand': shlex.quote(ssh_proxy_command),
         })
     elif ssh_proxy_jump is not None:
-        # Convert ProxyJump to an implicit ProxyCommand, mirroring OpenSSH's
-        # behavior. This allows us to inject -E <log_file> because otherwise
-        # OpenSSH does not pass the log file to the derived ProxyCommand and
-        # we could only log it to stderr (with -v), which can be noisy.
+        # Always convert ProxyJump to a derived ProxyCommand. OpenSSH's
+        # native -o ProxyJump does NOT propagate -i / -o CertificateFile
+        # to the inner connection, so cert auth on the jump host fails
+        # ("Permission denied (publickey)"). The derived form embeds the
+        # key and cert explicitly in the inner ssh. ControlMaster on the
+        # outer connection still multiplexes the destination side.
         # See: https://github.com/openssh/openssh-portable/blob/a6f8f793d427a831be1b350741faa4f34066d55f/ssh.c#L1355-L1382 # pylint: disable=line-too-long
-        derived_proxy_command = _proxyjump_to_proxycommand(
-            ssh_proxy_jump, ssh_log_file)
+        derived_proxy_command = proxyjump_to_proxycommand(
+            ssh_proxy_jump, ssh_log_file, ssh_private_key, ssh_certificate_file)
         logger.debug(f'--- ProxyJump: {ssh_proxy_jump} -> '
                      f'ProxyCommand: {derived_proxy_command} ---')
         arg_dict.update({
@@ -332,6 +405,12 @@ class CommandRunner:
     def __init__(self, node: Tuple[Any, Any], **kwargs):
         del kwargs  # Unused.
         self.node = node
+
+    def warmup_control_master(self) -> None:
+        """Pre-establish a persistent connection if the runner supports it.
+
+        Default is a no-op; SSH-based runners override this.
+        """
 
     @property
     def node_id(self) -> str:
@@ -885,9 +964,11 @@ class SSHCommandRunner(CommandRunner):
         ssh_proxy_jump: Optional[str] = None,
         docker_user: Optional[str] = None,
         disable_control_master: Optional[bool] = False,
+        force_control_master: bool = False,
         port_forward_execute_remote_command: Optional[bool] = False,
         enable_interactive_auth: bool = False,
         disable_identities_only: bool = False,
+        ssh_certificate_file: Optional[str] = None,
     ):
         """Initialize SSHCommandRunner.
 
@@ -916,6 +997,10 @@ class SSHCommandRunner(CommandRunner):
             disable_control_master: bool; specifies either or not the ssh
                 command will utilize ControlMaster. We currently disable
                 it for k8s instance.
+            force_control_master: If True, enable ControlMaster even when
+                ssh_proxy_command or ssh_proxy_jump is set. Useful for Slurm
+                where SSH latency through proxy jumps makes multiplexing
+                critical for performance.
             port_forward_execute_remote_command: bool; specifies whether to
                 add -N to the port forwarding command. This is useful if you
                 want to run a command on the remote machine to make sure the
@@ -923,10 +1008,16 @@ class SSHCommandRunner(CommandRunner):
             disable_identities_only: If True, do not set IdentitiesOnly=yes.
                 This allows SSH to use keys from ssh-agent and default key
                 locations in addition to any explicitly specified key.
+            ssh_certificate_file: Optional path to an SSH certificate file
+                to pass via '-o CertificateFile'. Used for clusters requiring
+                signed SSH certificate authentication.
         """
         super().__init__(node)
         ip, port = node
         self.ssh_private_key = ssh_private_key
+        self.ssh_certificate_file = ssh_certificate_file
+        if ssh_certificate_file is not None:
+            _check_ssh_certificate_expiry(ssh_certificate_file)
         self.ssh_control_name = (
             None if ssh_control_name is None else hashlib.md5(
                 ssh_control_name.encode()).hexdigest()[:_HASH_MAX_LENGTH])
@@ -935,6 +1026,7 @@ class SSHCommandRunner(CommandRunner):
         self.disable_control_master = (
             disable_control_master or
             control_master_utils.should_disable_control_master())
+        self.force_control_master = force_control_master
         self.disable_identities_only = disable_identities_only
         # Ensure SSH key is available. For SkyPilot-managed keys, create from
         # database. For external keys (e.g., Slurm clusters), verify existence.
@@ -974,7 +1066,8 @@ class SSHCommandRunner(CommandRunner):
                     ssh_proxy_command=inner_proxy_command,
                     port=inner_proxy_port,
                     disable_control_master=self.disable_control_master,
-                    disable_identities_only=self.disable_identities_only) +
+                    disable_identities_only=self.disable_identities_only,
+                    ssh_certificate_file=ssh_certificate_file) +
                 ['-W', '%h:%p', f'{ssh_user}@{ip}'])
         else:
             self.ip = ip
@@ -1052,9 +1145,92 @@ class SSHCommandRunner(CommandRunner):
             port=self.port,
             connect_timeout=connect_timeout,
             disable_control_master=self.disable_control_master,
+            force_control_master=self.force_control_master,
             ssh_log_file=ssh_log_file,
             disable_identities_only=self.disable_identities_only,
+            ssh_certificate_file=self.ssh_certificate_file,
         ) + [f'{self.ssh_user}@{self.ip}']
+
+    def warmup_control_master(self) -> None:
+        """Pre-establish a ControlMaster SSH connection.
+
+        Starts a background master connection so subsequent SSH operations
+        multiplex over it (~0s) instead of each opening a fresh connection.
+        Safe to call multiple times; ssh -O check is a no-op if the master
+        is already running. Uses a file lock to prevent races when multiple
+        runners target the same host concurrently.
+        """
+        if self.ssh_control_name is None or self.disable_control_master:
+            return
+        control_dir = _ssh_control_path(self.ssh_control_name)
+        if control_dir is None:
+            return
+        lock_path = os.path.join(control_dir, '.warmup.lock')
+        # The warmup is a best-effort optimization shared across all runners
+        # targeting the same host (via DEFAULT_SSH_CONTROL_NAME). Under
+        # contention (e.g. concurrent API-server processes warming the same
+        # proxy-jump host) the lock may not be acquired within the timeout.
+        # Degrade gracefully in that case: subsequent ssh just opens its own
+        # connection. This matches how filelock.Timeout is handled in
+        # sky/utils/locks.py and sky/workspaces/core.py.
+        try:
+            with filelock.FileLock(lock_path, timeout=_WARMUP_LOCK_TIMEOUT):
+                base = self.ssh_base_command(ssh_mode=SshMode.NON_INTERACTIVE,
+                                             port_forward=None,
+                                             connect_timeout=None)
+                # Use shell=True with ' '.join, matching how SSHCommandRunner
+                # invokes ssh elsewhere. ssh_options_list shlex.quote()s the
+                # ProxyCommand value to be safe for shell-mode invocation; if
+                # we used subprocess.run with a list (no shell), the outer
+                # quotes would be passed through to ssh and break system()'s
+                # `/bin/sh -c <value>` invocation (the shell would see the
+                # whole quoted string as a single word).
+                check_cmd = ' '.join(base + ['-O', 'check'])
+                rc = subprocess.call(check_cmd,
+                                     shell=True,
+                                     stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+                if rc == 0:
+                    return
+                # Override LogLevel=ERROR (set in ssh_options_list) with INFO
+                # so connection-level errors surface in stderr. ssh takes the
+                # first value of each -o option, so we replace rather than
+                # append.
+                warm_base = [
+                    'LogLevel=INFO' if part == 'LogLevel=ERROR' else part
+                    for part in base
+                ]
+                start_cmd = ' '.join(warm_base + ['-fN'])
+                logger.debug('Warming up ControlMaster: %s', start_cmd)
+                # Bound the subprocess so a hung connect cannot pin the lock
+                # for the full lock-acquire window and starve waiters. `ssh
+                # -fN` forks to the background once the master is up, so this
+                # normally returns well within the timeout.
+                try:
+                    result = subprocess.run(start_cmd,
+                                            shell=True,
+                                            stdout=subprocess.PIPE,
+                                            stderr=subprocess.PIPE,
+                                            timeout=_WARMUP_SSH_TIMEOUT,
+                                            check=False)
+                except subprocess.TimeoutExpired:
+                    logger.warning(
+                        'ControlMaster warmup timed out after %ds.\n'
+                        'Command: %s', _WARMUP_SSH_TIMEOUT, start_cmd)
+                    return
+                if result.returncode != 0:
+                    stderr = result.stderr.decode('utf-8',
+                                                  errors='replace').strip()
+                    logger.warning(
+                        'ControlMaster warmup failed (rc=%d).\nCommand: %s\n'
+                        'stderr: %s', result.returncode, start_cmd, stderr or
+                        '(empty)')
+        except filelock.Timeout:
+            logger.warning(
+                'Could not acquire the ControlMaster warmup lock at %s '
+                'within %ds; skipping warmup. Subsequent SSH connections '
+                'will open their own connections.', lock_path,
+                _WARMUP_LOCK_TIMEOUT)
 
     def _retry_with_interactive_auth(
             self, session_id: str, command: List[str], log_path: str,
@@ -1394,7 +1570,9 @@ class SSHCommandRunner(CommandRunner):
                 docker_ssh_proxy_command=docker_ssh_proxy_command,
                 port=self.port,
                 disable_control_master=self.disable_control_master,
-                disable_identities_only=self.disable_identities_only))
+                force_control_master=self.force_control_master,
+                disable_identities_only=self.disable_identities_only,
+                ssh_certificate_file=self.ssh_certificate_file))
         rsh_option = f'ssh {ssh_options}'
         self._rsync(source,
                     target,
@@ -1884,8 +2062,9 @@ class SlurmCommandRunner(SSHCommandRunner):
 job_id=$(echo "$1" | cut -d+ -f1)
 node_list=$(echo "$1" | cut -d+ -f2)
 shift
-exec {ssh_command} srun --unbuffered --quiet --overlap {extra_srun_args}\\
-    --jobid="$job_id" --nodelist="$node_list" --nodes=1 --ntasks=1 "$@"
+exec {ssh_command} srun --unbuffered --quiet --overlap \\
+    --jobid="$job_id" --nodelist="$node_list" --nodes=1 --ntasks=1 \\
+    {extra_srun_args}"$@"
 """
         encoded_info = f'{self.job_id}+{self.slurm_node}'
         with tempfile.NamedTemporaryFile(mode='w', suffix='.sh',
@@ -1929,18 +2108,30 @@ exec {ssh_command} srun --unbuffered --quiet --overlap {extra_srun_args}\\
             cmd = ' '.join(cmd)
 
         # Build inner command with environment setup.
+        # Set HOME to sky_dir and TMPDIR to /tmp for all paths.
+        venv_activate = (f'{self.skypilot_runtime_dir}/'
+                         f'skypilot-runtime/bin/activate')
+        # For podman-hpc in-container: HOME=/root (ephemeral, matches
+        # interactive SSH). For host-side and pyxis: HOME=sky_dir (NFS).
+        is_podman_hpc = (self.container_args is not None and
+                         self.container_args.startswith('podman-hpc'))
+        home_dir = '/root' if (in_container and
+                               is_podman_hpc) else (self.sky_dir)
+        home_and_env = (f'export {constants.SKY_RUNTIME_DIR_ENV_VAR_KEY}='
+                        f'"{self.skypilot_runtime_dir}" && '
+                        f'export TMPDIR=/tmp && '
+                        f'{self._ENV_SETUP} && '
+                        f'cd {home_dir} && export HOME="$PWD" && '
+                        f'{{ [ -f {venv_activate} ] && '
+                        f'source {venv_activate}; true; }}')
         if in_container:
             assert self.container_args is not None, (
                 '_run_via_srun with in_container=True called but '
                 'container_args not set')
-            inner_cmd = f'{self._ENV_SETUP} && {cmd}'
+            inner_cmd = f'{home_and_env} && {cmd}'
             extra_srun_args = f'{self.container_args} '
         else:
-            inner_cmd = (f'export {constants.SKY_RUNTIME_DIR_ENV_VAR_KEY}='
-                         f'"{self.skypilot_runtime_dir}" && '
-                         f'{self._ENV_SETUP} && '
-                         f'cd {self.sky_dir} && export HOME="$PWD" && '
-                         f'{cmd}')
+            inner_cmd = f'{home_and_env} && {cmd}'
             extra_srun_args = ''
 
         srun_cmd = (
@@ -1961,7 +2152,6 @@ exec {ssh_command} srun --unbuffered --quiet --overlap {extra_srun_args}\\
         stream_logs: bool = True,
         max_retry: int = 1,
     ) -> None:
-        # Default: run in container if container_args set, otherwise on host
         in_container = self.container_args is not None
         self._rsync_via_srun(source=source,
                              target=target,
@@ -1994,7 +2184,11 @@ exec {ssh_command} srun --unbuffered --quiet --overlap {extra_srun_args}\\
         cmd: Union[str, List[str]],
         **kwargs,
     ) -> Union[int, Tuple[int, str, str]]:
-        # Both host and container: ensure environment is consistent.
+        # Slurm sets up its own environment in _run_via_srun (venv,
+        # HOME, etc.), so never source .bashrc on the login node — it
+        # may not exist and is not needed.
+        kwargs['source_bashrc'] = False
+        # Run on host first, then container if applicable.
         result = self._run_via_srun(cmd, in_container=False, **kwargs)
         if self.container_args:
             returncode = result if isinstance(result, int) else result[0]

@@ -1,6 +1,8 @@
 """Slurm instance provisioning."""
 
+import json
 import os
+import random
 import shlex
 import tempfile
 import threading
@@ -15,6 +17,7 @@ from sky import skypilot_config
 from sky.adaptors import slurm
 from sky.provision import common
 from sky.provision import constants
+from sky.provision import logging as provision_logging
 from sky.provision.slurm import utils as slurm_utils
 from sky.skylet import constants as skylet_constants
 from sky.utils import command_runner
@@ -30,14 +33,200 @@ logger = sky_logging.init_logger(__name__)
 
 PROVISION_SCRIPTS_DIRECTORY_NAME = '.sky_provision'
 
+# podman-hpc 1.1.0's migrate step replaces a moved tag by renaming the
+# previous image's 'repo:tag' name to the bare 'repo' (drop_tag in
+# migrate2scratch.py) instead of removing the name. The second time the
+# same tag moves, two images end up holding the identical bare name, and
+# podman (>= 4.9) then refuses to load the read-only squash store entirely:
+#   Error: read-only image store assigns the same name to multiple images
+# After that, every podman command on every node exits 125 until the store
+# is repaired. Fixed upstream in podman-hpc v1.1.1 (commit d6f9fd9), which
+# removes names instead of renaming them.
+#
+# This script applies the upstream fix's semantics pre-emptively, editing
+# names in images.json without removing any image or squash file (files
+# may be mounted by running clusters, and generations can share squash
+# files, so deletion is never safe here):
+#   1. Prevention: strip the bare-name variants of the target image
+#      (argv[1]) from every holder, so the upcoming pull's drop_tag
+#      rename always lands on a free name. Variants cover podman's
+#      name normalization (docker.io/, docker.io/library/, localhost/).
+#      Digest references never collide and are left alone.
+#   2. Self-heal: for names already claimed by multiple images (a store
+#      poisoned before this fix), keep the newest claimant and strip the
+#      name from the rest.
+# Records left nameless stay in the store as dangling images, matching
+# what upstream's fixed drop_tag produces. The rewrite is atomic
+# (os.replace); concurrent pulls' own non-atomic writes are a pre-existing
+# podman-hpc limitation. Editing the JSON directly also works while podman
+# itself cannot load the store. Must stay Python 3.6 compatible (login
+# nodes run SLES python3.6).
+_FREE_SQUASH_STORE_NAMES_PY = """\
+import json
+import os
+import sys
+import tempfile
+import time
+
+squash_dir = os.environ.get('SQUASH_DIR')
+if not squash_dir:
+    scratch = os.environ.get('SCRATCH')
+    if not scratch:
+        print('[container] SQUASH_DIR and SCRATCH unset; '
+              'skipping squash store check')
+        sys.exit(0)
+    squash_dir = os.path.join(scratch, 'storage')
+images_json = os.path.join(squash_dir, 'overlay-images', 'images.json')
+print('[container] Checking squash store ' + images_json)
+if not os.path.exists(images_json):
+    sys.exit(0)
+
+images = None
+for attempt in range(3):
+    try:
+        with open(images_json) as f:
+            images = json.load(f)
+        break
+    except ValueError:
+        # Concurrent non-atomic writer (podman-hpc migrate); retry.
+        time.sleep(1)
+if images is None:
+    sys.exit('[container] images.json unreadable after retries')
+
+changed = False
+
+# Prevention: free the bare names drop_tag could mint for the target.
+# Tag detection deliberately mirrors podman-hpc's get_img_info.
+target = sys.argv[1] if len(sys.argv) > 1 else ''
+bare_names = set()
+if target and '@' not in target:
+    if ':' not in target:
+        target = target + ':latest'
+    bare = ':'.join(target.split(':')[:-1])
+    for prefix in ('', 'docker.io/', 'docker.io/library/', 'localhost/'):
+        bare_names.add(prefix + bare)
+for img in images:
+    names = img.get('names') or []
+    kept = [n for n in names if n not in bare_names]
+    if len(kept) != len(names):
+        print('[container] Freeing bare name(s) held by ' + img['id'][:12])
+        img['names'] = kept
+        changed = True
+
+# Self-heal: names still claimed by more than one image.
+claimants_by_name = {}
+for img in images:
+    for name in img.get('names') or []:
+        claimants_by_name.setdefault(name, {})[img['id']] = img
+for name, by_id in claimants_by_name.items():
+    if len(by_id) < 2:
+        continue
+    # Keep the newest build; older claimants are superseded generations.
+    # (Lexicographic compare of 'created' is close enough: it can only
+    # misorder same-second builds, which are equally stale.)
+    claimants = sorted(by_id.values(), key=lambda i: i.get('created') or '')
+    for img in claimants[:-1]:
+        print('[container] Stripping duplicated name ' + name +
+              ' from ' + img['id'][:12])
+        img['names'] = [n for n in (img.get('names') or []) if n != name]
+        changed = True
+
+if changed:
+    fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(images_json))
+    with os.fdopen(fd, 'w') as f:
+        json.dump(images, f)
+    os.replace(tmp_path, images_json)
+"""
+
+
+def _prevent_squash_store_name_collisions(
+        login_node_runner: 'command_runner.SSHCommandRunner',
+        container_image: str) -> None:
+    """Free squash-store image names that would (or already do) collide.
+
+    See _FREE_SQUASH_STORE_NAMES_PY for why collisions appear. Called
+    before ``podman-hpc pull`` so the migrate step inside the pull can
+    never mint a duplicate name, and so a store poisoned before this fix
+    self-heals on the next launch.
+    """
+    heal_cmd = (f'python3 -c {shlex.quote(_FREE_SQUASH_STORE_NAMES_PY)} '
+                f'{shlex.quote(container_image)}')
+    rc, stdout, stderr = login_node_runner.run(
+        heal_cmd,
+        log_path=str(provision_logging.get_log_path()),
+        stream_logs=False,
+        require_outputs=True)
+    subprocess_utils.handle_returncode(
+        rc,
+        heal_cmd,
+        'Failed to free stale image names in the podman-hpc squash store.',
+        stderr=f'{stdout}\n{stderr}')
+
+
+def _prepare_container_image_on_login_node(
+    login_node_runner: 'command_runner.SSHCommandRunner',
+    container_image: str,
+    docker_login_config: Optional[Dict[str, str]],
+) -> None:
+    """Pull the container image to shared scratch from the Slurm login
+    node, before sbatch is submitted.
+
+    ``podman-hpc pull`` downloads the image and automatically migrates
+    it to a squashfs file in shared scratch that every compute node
+    mounts read-only at run time. Workers never need their own pull.
+    Already-cached layers are skipped, so re-pulls of an unchanged
+    image only cost a registry manifest check.
+
+    This must run on a single host. mksquashfs refuses to overwrite
+    files it cannot parse as valid squashfs, so two concurrent pulls
+    targeting the same content-addressed path in shared scratch corrupt
+    the file mid-write and poison every subsequent launch. Doing it
+    once from the login node sidesteps the race entirely.
+    """
+    quoted_image = shlex.quote(container_image)
+
+    if docker_login_config:
+        server = docker_login_config['server']
+        username = docker_login_config['username']
+        password = docker_login_config['password']
+        logger.info(f'[container] Logging in to {server}')
+        login_cmd = (f'podman-hpc login '
+                     f'--username {shlex.quote(username)} '
+                     f'--password {shlex.quote(password)} '
+                     f'{shlex.quote(server)}')
+        rc = login_node_runner.run(login_cmd,
+                                   log_path=str(
+                                       provision_logging.get_log_path()),
+                                   stream_logs=False)
+        subprocess_utils.handle_returncode(
+            rc, login_cmd, f'podman-hpc login to {server!r} failed.')
+
+    logger.info('[container] Checking squash store for stale image names')
+    _prevent_squash_store_name_collisions(login_node_runner, container_image)
+
+    logger.info(f'[container] Pulling image with podman-hpc: {container_image}')
+    pull_cmd = f'podman-hpc pull {quoted_image}'
+    rc = login_node_runner.run(pull_cmd,
+                               log_path=str(provision_logging.get_log_path()),
+                               stream_logs=False)
+    subprocess_utils.handle_returncode(
+        rc, pull_cmd, f'podman-hpc pull {container_image!r} failed.')
+
 
 def _sbatch_log_path(base_dir: str, job_id: str) -> str:
     return f'{base_dir}/{PROVISION_SCRIPTS_DIRECTORY_NAME}/slurm-{job_id}.out'
 
 
-POLL_INTERVAL_SECONDS = 2
+_DEFAULT_POLL_INTERVAL_SECONDS = 2
 # Default KillWait is 30 seconds, so we add some buffer time here.
 _JOB_TERMINATION_TIMEOUT_SECONDS = 60
+# Sentinel for safe attribute access on optional JobInfo.
+_EMPTY_JOB_INFO = slurm.JobInfo(job_id='',
+                                state=None,
+                                reason=None,
+                                nodelist=None)
+# How often to query pending job count (cosmetic UX only).
+_PENDING_COUNT_INTERVAL_SECONDS = 30
 
 # sbatch options that SkyPilot controls and must not be overridden by users.
 # These are either set dynamically based on the resource spec, or are required
@@ -47,13 +236,15 @@ _SBATCH_PROTECTED_OPTIONS = frozenset({
     'output',
     'error',
     'nodes',
-    'time',
     'wait-all-nodes',
     'no-requeue',
     'cpus-per-task',
     'mem',
     'gres',
     'partition',
+    # Note: --time is intentionally NOT protected. SkyPilot does not
+    # set it itself, and clusters with QoS MaxWall require users to
+    # specify it. Users set it via sbatch_options.time in config.
 })
 
 
@@ -108,17 +299,27 @@ def _build_custom_sbatch_directives(sbatch_options: Dict[str, Any]) -> str:
     return '\n' + '\n'.join(lines)
 
 
+def _poll_sleep(poll_interval: float) -> None:
+    """Sleep for the poll interval with jitter to avoid thundering herd."""
+    jitter = random.uniform(0, poll_interval * 0.2)
+    time.sleep(poll_interval + jitter)
+
+
 def _wait_for_job_nodes(
+    tracker: 'slurm.SlurmJobInfo',
     client: 'slurm.SlurmClient',
     job_id: str,
     timeout: int,
     partition: str,
     on_pending: Callable[[str, Optional[str], Optional[int]], None],
+    poll_interval: float = _DEFAULT_POLL_INTERVAL_SECONDS,
+    sbatch_log_dir: Optional[str] = None,
 ) -> None:
     """Wait for a Slurm job to have nodes allocated.
 
     Args:
-        client: The Slurm client to use for queries.
+        tracker: SlurmJobInfo cache for job state queries.
+        client: SlurmClient for pending job count (different scope).
         job_id: The Slurm job ID.
         timeout: Maximum time to wait in seconds. If negative, wait
             indefinitely.
@@ -126,44 +327,78 @@ def _wait_for_job_nodes(
         on_pending: Optional callback invoked when the job is pending or
             configuring. Called with (state, reason, pending_count) where
             reason and pending_count may be None.
+        poll_interval: Seconds between squeue polls. Defaults to
+            _DEFAULT_POLL_INTERVAL_SECONDS.
+        sbatch_log_dir: If set, on failure try to read the sbatch
+            output log from this directory and include it in the
+            error message.
     """
+
+    def _get_sbatch_log_tail() -> str:
+        """Try to fetch the last lines of the sbatch output log."""
+        if sbatch_log_dir is None:
+            return ''
+        log_path = _sbatch_log_path(sbatch_log_dir, job_id)
+        try:
+            content = client.read_file(log_path)
+            if content:
+                return f'\n--- sbatch output (last lines) ---\n{content}'
+        except Exception:  # pylint: disable=broad-except
+            pass
+        return ''
+
     start_time = time.time()
     last_state = None
+    last_pending_count_time = 0.0
 
     while timeout < 0 or time.time() - start_time < timeout:
-        state = client.get_job_state(job_id)
+        tracker.poll()
+        info = tracker.job_info(job_id)
 
+        state = info.state if info is not None else None
         if state != last_state:
             logger.debug(f'Job {job_id} state: {state}')
             last_state = state
 
         if state is None:
-            raise RuntimeError(f'Job {job_id} not found. It may have been '
-                               'cancelled or failed.')
+            # Job may not be visible in squeue immediately after
+            # submission. Wait for a fresh poll before giving up.
+            tracker.poll(block=True)
+            info = tracker.job_info(job_id)
+            if info is None:
+                raise RuntimeError(f'Job {job_id} not found. It may have been '
+                                   f'cancelled or failed.'
+                                   f'{_get_sbatch_log_tail()}')
+            state = info.state
 
         if state in ('COMPLETED', 'CANCELLED', 'FAILED', 'TIMEOUT'):
             raise RuntimeError(f'Job {job_id} terminated with state {state} '
-                               'before nodes were allocated.')
+                               f'before nodes were allocated.'
+                               f'{_get_sbatch_log_tail()}')
 
         if state in ('PENDING', 'CONFIGURING') and on_pending is not None:
             try:
-                reason = client.get_job_reason(job_id)
+                # Pending count is cosmetic; query it infrequently.
                 pending_count: Optional[int] = None
-                if partition is not None:
+                now = time.time()
+                if (partition is not None and now - last_pending_count_time >=
+                        _PENDING_COUNT_INTERVAL_SECONDS):
                     pending_count = client.get_pending_job_count(
                         partition, exclude_job_id=job_id)
                     if pending_count < 0:
                         pending_count = None
+                    last_pending_count_time = now
+                reason = info.reason if info is not None else None
                 on_pending(state, reason, pending_count)
             except Exception as e:  # pylint: disable=broad-except
                 logger.debug(f'Failed to get pending status for job '
                              f'{job_id}: {e}')
 
-        if client.check_job_has_nodes(job_id):
+        if info is not None and info.nodelist:
             logger.debug(f'Job {job_id} has nodes allocated')
             return
 
-        time.sleep(2)
+        _poll_sleep(poll_interval)
 
     raise TimeoutError(f'Job {job_id} did not get nodes allocated within '
                        f'{timeout} seconds. Last state: {last_state}')
@@ -203,12 +438,82 @@ def _enroot_container_name_global_scope(cluster_name_on_cloud: str) -> str:
     return f'pyxis_{slurm_utils.pyxis_container_name(cluster_name_on_cloud)}'
 
 
+def _sbatch_keep_alive_block(
+    container_image: Optional[str],
+    proctrack_type: Optional[str],
+    container_runtime: Optional[str],
+    sky_cluster_home_dir: str,
+    skypilot_runtime_dir: str,
+    cluster_name_on_cloud: str,
+    num_nodes: int,
+) -> str:
+    """Build the block that keeps the sbatch job alive.
+
+    For most cases, this is just `sleep infinity` or `wait`.
+    For podman-hpc with proctrack/cgroup, the batch step also launches
+    the Skylet and Dropbear: processes started via srun steps get killed
+    by cgroup cleanup, but processes started from the batch step survive
+    for the lifetime of the job.
+
+    Dropbear runs on every node so workers are reachable via
+    `<cluster>-workerN` aliases. We launch it through a backgrounded
+    `srun --overlap` whose payload (`exec dropbear -F`) never returns —
+    the srun step therefore lives for the full job, keeping its cgroup
+    open and dropbear alive on every node.
+    """
+    if container_image is None:
+        return 'sleep infinity'
+    if container_runtime != 'podman-hpc' or proctrack_type != 'cgroup':
+        return 'wait'
+
+    container_name = slurm_utils.podman_hpc_container_name(
+        cluster_name_on_cloud)
+    signal_file = (f'{skypilot_runtime_dir}/'
+                   f'{skylet_constants.SLURM_SKYLET_START_SIGNAL}')
+    # Env file written by start_skylet_on_head_node (in-container HOME=/root,
+    # which is skypilot_runtime_dir on the host). It carries the heartbeat/
+    # usage exports (SKYPILOT_HEARTBEAT_*, SKYPILOT_USAGE_RUN_ID) so the
+    # batch-step Skylet's heartbeat matches the non-podman-hpc path. Sourced
+    # with `set -a` so the exports propagate into the Skylet process.
+    env_file = (f'{skypilot_runtime_dir}/'
+                f'{skylet_constants.SLURM_SKYLET_ENV_FILE}')
+    skylet_cmd = (
+        f'source {skypilot_runtime_dir}/skypilot-runtime/bin/activate && '
+        f'export HOME={sky_cluster_home_dir} && '
+        f'export SKY_RUNTIME_DIR={skypilot_runtime_dir} && '
+        f'set -a; [ -f {env_file} ] && . {env_file}; set +a && '
+        f'python -m sky.skylet.attempt_skylet')
+    auth_keys_src = f'{sky_cluster_home_dir}/.ssh/authorized_keys'
+    dropbear_port = slurm_utils.PODMAN_HPC_DROPBEAR_PORT
+    # `exec` makes dropbear PID 1 of the srun task so cgroup teardown
+    # signals it directly when sbatch exits.
+    setup_and_dropbear_cmd = (
+        f'mkdir -p /root/.ssh && '
+        f'cp {auth_keys_src} /root/.ssh/authorized_keys 2>/dev/null; '
+        f'chmod 700 /root/.ssh && chmod 600 /root/.ssh/authorized_keys && '
+        f'DROPBEAR=$(command -v dropbear) && '
+        f'exec "$DROPBEAR" -F -s -R -p 127.0.0.1:{dropbear_port}')
+
+    return (f'while [ ! -f {signal_file} ]; do sleep 1; done\n'
+            f'rm -f {signal_file}\n'
+            f'srun --overlap --quiet --nodes={num_nodes} '
+            f'--ntasks-per-node=1 '
+            f'podman-hpc exec {shlex.quote(container_name)} '
+            f'bash -c {shlex.quote(setup_and_dropbear_cmd)} &\n'
+            f'echo "[sbatch] Dropbear started on port {dropbear_port} '
+            f'across {num_nodes} node(s)"\n'
+            f'bash -c {shlex.quote(skylet_cmd)} &\n'
+            f'echo "[sbatch] Skylet started from batch step on host"\n'
+            'wait')
+
+
 def _wait_for_job_ready(
     login_node_runner: 'command_runner.SSHCommandRunner',
-    client: 'slurm.SlurmClient',
+    tracker: 'slurm.SlurmJobInfo',
     job_id: str,
     ready_signal: str,
     slurm_log: str,
+    poll_interval: float = _DEFAULT_POLL_INTERVAL_SECONDS,
 ) -> None:
     """Wait for Slurm job initialization to complete.
 
@@ -216,8 +521,6 @@ def _wait_for_job_ready(
     1. The job exits/fails (state not in PENDING/RUNNING/CONFIGURING)
     2. The ready signal file never appears
     """
-    poll_interval_seconds = 1
-
     while True:
         rc, _, _ = login_node_runner.run(f'test -f {ready_signal}',
                                          require_outputs=True,
@@ -225,15 +528,17 @@ def _wait_for_job_ready(
         if rc == 0:
             return
 
-        job_state = client.get_job_state(job_id)
+        tracker.poll()
+        info = tracker.job_info(job_id)
+        state = info.state if info is not None else None
         # Job states that indicate the job is still initializing
         # See: https://slurm.schedmd.com/squeue.html#SECTION_JOB-STATE-CODES
-        if job_state not in ('PENDING', 'RUNNING', 'CONFIGURING'):
-            raise RuntimeError(f'Slurm job {job_id} exited ({job_state}) '
+        if state not in ('PENDING', 'RUNNING', 'CONFIGURING'):
+            raise RuntimeError(f'Slurm job {job_id} exited ({state}) '
                                'before initialization completed. See sbatch '
                                f'logs for details: {slurm_log}')
 
-        time.sleep(poll_interval_seconds)
+        _poll_sleep(poll_interval)
 
 
 @timeline.event
@@ -249,11 +554,18 @@ def _create_virtual_instance(
     ssh_config_dict = provider_config['ssh']
     ssh_host = ssh_config_dict['hostname']
     ssh_port = int(ssh_config_dict['port'])
-    ssh_user = ssh_config_dict['user']
+    ssh_user = ssh_config_dict.get('user')
     ssh_key = ssh_config_dict.get('private_key', None)
     ssh_proxy_command = ssh_config_dict.get('proxycommand', None)
     ssh_proxy_jump = ssh_config_dict.get('proxyjump', None)
     identities_only = ssh_config_dict.get('identities_only', False)
+    ssh_certificate_file = ssh_config_dict.get('certificate_file', None)
+
+    if not ssh_user:
+        raise exceptions.SlurmSshSetupRequired(
+            'Slurm SSH credentials have not been configured on this '
+            'API server.\nPlease run: sky setup-slurm-ssh')
+
     partition = slurm_utils.get_partition_from_config(provider_config)
 
     client = slurm.SlurmClient(
@@ -264,6 +576,7 @@ def _create_virtual_instance(
         ssh_proxy_command=ssh_proxy_command,
         ssh_proxy_jump=ssh_proxy_jump,
         identities_only=identities_only,
+        ssh_certificate_file=ssh_certificate_file,
     )
 
     slurm_cluster = slurm_utils.get_slurm_cluster_from_config(provider_config)
@@ -273,7 +586,16 @@ def _create_virtual_instance(
     if partition_info is None:
         raise ValueError(f'Partition info for {partition} not found '
                          f'for SLURM cluster {slurm_cluster}')
-    max_time = slurm_utils.format_slurm_duration(partition_info.maxtime)
+    # Use the most restrictive of partition MaxTime and QOS MaxWall.
+    effective_maxtime = partition_info.maxtime
+    qos_max_wall = client.get_partition_qos_max_wall(partition)
+    if qos_max_wall is not None:
+        if effective_maxtime is None or qos_max_wall < effective_maxtime:
+            effective_maxtime = qos_max_wall
+    max_time = slurm_utils.format_slurm_duration(effective_maxtime)
+    poll_interval: float = provider_config.get('poll_interval',
+                                               _DEFAULT_POLL_INTERVAL_SECONDS)
+    tracker = client.job_tracker(cluster_name_on_cloud, poll_interval)
 
     # COMPLETING state occurs when a job is being terminated - during this
     # phase, slurmd sends SIGTERM to tasks, waits for KillWait period, sends
@@ -282,34 +604,37 @@ def _create_virtual_instance(
     # cancelled or has finished. Jobs can get stuck in COMPLETING if epilog
     # scripts hang or tasks don't respond to signals, so we wait with a
     # timeout.
-    completing_jobs = client.query_jobs(
-        cluster_name_on_cloud,
-        ['completing'],
-    )
+    tracker.poll()
+    completing = [
+        j for j in tracker.jobs()
+        if (tracker.job_info(j) or _EMPTY_JOB_INFO).state == 'COMPLETING'
+    ]
     start_time = time.time()
-    while (completing_jobs and
+    while (completing and
            time.time() - start_time < _JOB_TERMINATION_TIMEOUT_SECONDS):
-        logger.debug(f'Found {len(completing_jobs)} completing jobs. '
-                     f'Waiting for them to finish: {completing_jobs}')
-        time.sleep(POLL_INTERVAL_SECONDS)
-        completing_jobs = client.query_jobs(
-            cluster_name_on_cloud,
-            ['completing'],
-        )
-    if completing_jobs:
+        logger.debug(f'Found {len(completing)} completing jobs. '
+                     f'Waiting for them to finish: {completing}')
+        _poll_sleep(poll_interval)
+        tracker.poll()
+        completing = [
+            j for j in tracker.jobs()
+            if (tracker.job_info(j) or _EMPTY_JOB_INFO).state == 'COMPLETING'
+        ]
+    if completing:
         # TODO(kevin): Automatically handle this, following the suggestions in
         # https://slurm.schedmd.com/troubleshoot.html#completing
-        raise RuntimeError(f'Found {len(completing_jobs)} jobs still in '
+        raise RuntimeError(f'Found {len(completing)} jobs still in '
                            'completing state after '
                            f'{_JOB_TERMINATION_TIMEOUT_SECONDS}s. '
                            'This is typically due to non-killable processes '
                            'associated with the job.')
 
-    # Check if job already exists
-    existing_jobs = client.query_jobs(
-        cluster_name_on_cloud,
-        ['pending', 'running'],
-    )
+    # Check if job already exists — pending or running jobs for this cluster.
+    existing_jobs = [
+        j for j in tracker.jobs()
+        if (tracker.job_info(j) or _EMPTY_JOB_INFO).state in ('PENDING',
+                                                              'RUNNING')
+    ]
 
     provision_timeout: int = provider_config['provision_timeout']
     wait_str = ('indefinitely'
@@ -347,6 +672,11 @@ def _create_virtual_instance(
                                                          region=region,
                                                          keys=('tmpdir',),
                                                          default_value=None)
+    container_mounts_config: Optional[list] = (
+        skypilot_config.get_effective_region_config(cloud='slurm',
+                                                    region=region,
+                                                    keys=('container_mounts',),
+                                                    default_value=None))
     if existing_jobs:
         assert len(existing_jobs) == 1, (
             f'Multiple jobs found with name {cluster_name_on_cloud}: '
@@ -357,8 +687,14 @@ def _create_virtual_instance(
                      f'(JOBID: {job_id})')
 
         # Wait for nodes to be allocated (job might be in PENDING state)
-        _wait_for_job_nodes(client, job_id, provision_timeout, partition,
-                            _on_pending)
+        _wait_for_job_nodes(tracker,
+                            client,
+                            job_id,
+                            provision_timeout,
+                            partition,
+                            _on_pending,
+                            poll_interval=poll_interval,
+                            sbatch_log_dir=None)
         nodes, _ = client.get_job_nodes(job_id)
         # Reset spinner since nodes are now allocated
         rich_utils.force_update_status(
@@ -398,20 +734,34 @@ def _create_virtual_instance(
         ssh_key,
         ssh_proxy_command=ssh_proxy_command,
         ssh_proxy_jump=ssh_proxy_jump,
+        force_control_master=True,
         enable_interactive_auth=True,
         disable_identities_only=not identities_only,
+        ssh_certificate_file=ssh_certificate_file,
     )
+    login_node_runner.warmup_control_master()
     remote_home_dir = login_node_runner.get_remote_home_dir()
 
-    # Resolve shell variables (e.g. $USER) in workdir/tmpdir using the
-    # remote host's environment.
+    # Fetch the remote host's environment. Needed to:
+    # 1. Resolve shell variables in workdir/tmpdir/container_mounts
+    # 2. Pass host env vars into the container as SKYPILOT_HOST_ENV
+    remote_env = client.get_env()
+    if workdir is not None:
+        workdir = slurm_utils.expand_path_vars(workdir, remote_env)
+    if tmpdir is not None:
+        tmpdir = slurm_utils.expand_path_vars(tmpdir, remote_env)
     if workdir is not None or tmpdir is not None:
-        remote_env = client.get_env()
-        if workdir is not None:
-            workdir = slurm_utils.expand_path_vars(workdir, remote_env)
-        if tmpdir is not None:
-            tmpdir = slurm_utils.expand_path_vars(tmpdir, remote_env)
         logger.debug(f'Resolved workdir: {workdir}, tmpdir: {tmpdir}')
+    resolved_container_mounts: List[str] = []
+    if container_mounts_config is not None:
+        for mount in container_mounts_config:
+            parts = mount.split(':')
+            resolved_parts = [
+                slurm_utils.expand_path_vars(p, remote_env) for p in parts
+            ]
+            resolved_container_mounts.append(':'.join(resolved_parts))
+        logger.debug(f'Resolved container_mounts: '
+                     f'{resolved_container_mounts}')
 
     # Must be absolute — #SBATCH directives don't expand ~ or $HOME.
     sky_base_dir = workdir if workdir is not None else remote_home_dir
@@ -430,11 +780,12 @@ def _create_virtual_instance(
     slurm_marker_file = (
         f'{sky_cluster_home_dir}/{slurm_utils.SLURM_MARKER_FILE}')
 
-    # For non-Docker Hub registries, pyxis/enroot requires '#' separator
-    # between registry and path. See:
-    # https://github.com/NVIDIA/pyxis/wiki/Usage#registry-syntax
+    container_runtime = provider_config.get('container_runtime', None)
     container_image = resources.get('image_id')
-    if container_image is not None:
+    if container_image is not None and container_runtime != 'podman-hpc':
+        # For non-Docker Hub registries, pyxis/enroot requires '#' separator
+        # between registry and path. See:
+        # https://github.com/NVIDIA/pyxis/wiki/Usage#registry-syntax
         if container_image.endswith('.sqsh'):
             # Local .sqsh file, use path directly.
             pass
@@ -465,33 +816,91 @@ def _create_virtual_instance(
             # GRES without GPU type: #SBATCH --gres=gpu:<count>
             gpu_directive = f'#SBATCH --gres=gpu:{accelerator_count}'
 
+    # Pull and migrate the container image now, from the login node,
+    # before we build or submit the sbatch script. This is single-writer
+    # by construction (one machine, one process), which avoids the
+    # concurrent-migrate race that corrupts the shared squashfs when the
+    # same image is migrated from multiple compute nodes at once.
+    if container_image is not None and container_runtime == 'podman-hpc':
+        _prepare_container_image_on_login_node(
+            login_node_runner,
+            container_image,
+            provider_config.get('docker_login_config'),
+        )
+
     # Build container initialization block if container image specified
     container_block = ''
     if container_image is not None:
-        # Note: /dev/shm is NOT mounted here because enroot handles it:
-        # - If ENROOT_RESTRICT_DEV is set: /dev is restricted but /dev/shm is
-        #   explicitly mounted by the 10-devices.sh hook
-        # - If ENROOT_RESTRICT_DEV is unset: /dev is not restricted, so
-        #   /dev/shm is inherited from the host
-        # See:
-        # https://github.com/NVIDIA/enroot/blob/main/conf/hooks/10-devices.sh
         host_ccache_dir = '/tmp/ccache_$(id -u)'
         container_ccache_dir = '/var/cache/ccache'
         mount_paths = [
             f'{remote_home_dir}:{remote_home_dir}',
             f'{host_ccache_dir}:{container_ccache_dir}',
+            # Mount the runtime dir so host and container share the
+            # same DB, venv, and Skylet state (host /tmp is not
+            # visible inside the container by default).
+            f'{skypilot_runtime_dir}:{skypilot_runtime_dir}',
         ]
+        if container_runtime == 'podman-hpc':
+            # Mount the runtime dir as /root so HOME=/root is ephemeral
+            # (node-local /tmp). Only sky_logs is on NFS so the API
+            # server can read logs from the login node. sky_workdir and
+            # sky_templates are rsynced/copied per-node and don't need
+            # NFS — they live ephemerally under /root.
+            mount_paths += [
+                f'{skypilot_runtime_dir}:/root',
+            ]
         # When workdir differs from remote_home_dir (e.g. workdir is on
         # NFS at /home/ubuntu while $HOME is /home_local/ubuntu), mount
         # it so the container can access sky_cluster_home_dir.
         if workdir is not None and workdir != remote_home_dir:
             mount_paths.append(f'{workdir}:{workdir}')
-        container_mounts = ','.join(mount_paths)
+        # User-configured container mounts from ~/.sky/config.yaml.
+        mount_paths.extend(resolved_container_mounts)
         # Add sudo alias to bashrc since we're already root in the container.
         # This allows scripts with 'sudo' commands to work without modification.
         # For containers, ~ is /root which is isolated inside the container,
         # so modifying bashrc doesn't affect non-containerized sessions.
-        container_init_script = """\
+        if container_runtime == 'podman-hpc':
+            # Podman-HPC uses a persistent named container, so
+            # packages installed here are retained for exec calls.
+            # Allow apt-get update to fail partially — some HTTPS
+            # repos may be unreachable on HPC networks.
+            container_init_script = f"""\
+set -e
+echo "[container-init] Starting..."
+INIT_START=$SECONDS
+# Symlink sky_logs into /root so logs land on NFS where the API
+# server can read them. A bind mount would fail here because the
+# squashfs overlay is read-only (runc can't mkdir the mountpoint).
+ln -sfn {sky_cluster_home_dir}/sky_logs /root/sky_logs
+# Skip apt-get if all required binaries are already in the image.
+if command -v rsync >/dev/null 2>&1 && \
+   command -v curl >/dev/null 2>&1 && \
+   command -v git >/dev/null 2>&1 && \
+   command -v wget >/dev/null 2>&1 && \
+   command -v fusermount >/dev/null 2>&1; then
+  echo "[container-init] All packages already present, skipping apt-get"
+else
+  apt-get update || echo "[container-init] WARNING: apt-get update had errors (continuing)"
+  apt-get install -y ca-certificates rsync curl git wget fuse
+fi
+# Persist the container's PATH and LD_LIBRARY_PATH for Dropbear SSH
+# sessions. Dropbear starts login shells which source .profile (not
+# .bashrc). Without this, Dockerfile ENV vars like /usr/local/bin in
+# PATH and CUDA library paths would be missing.
+echo "export PATH=\\"$PATH\\"" >> ~/.profile
+# Include /usr/lib64 for NVIDIA driver libs (libcuda.so) mounted
+# at runtime by --gpu, which aren't in the Dockerfile's LD_LIBRARY_PATH.
+echo "export LD_LIBRARY_PATH=\\"/usr/lib64:$LD_LIBRARY_PATH\\"" >> ~/.profile
+# sudo is not available in rootless containers; alias it to no-op.
+echo 'alias sudo=""' >> ~/.profile
+echo "[container-init] Done in $((SECONDS - INIT_START))s"
+"""
+        else:
+            # Pyxis containers persist via :create/:exec, so packages
+            # installed here are retained for subsequent srun calls.
+            container_init_script = """\
 set -e
 echo "[container-init] Starting..."
 INIT_START=$SECONDS
@@ -510,45 +919,187 @@ echo "[container-init] Packages installed in $((SECONDS - INIT_START))s"
         container_cmd = shlex.quote(
             f'{container_init_script}'
             f'touch {container_init_done_dir}/$SLURM_PROCID && sleep infinity')
-        container_block = (
-            f'srun --nodes={num_nodes} mkdir -p {host_ccache_dir}\n'
-            f'CONTAINER_START=$SECONDS\n'
-            f'echo "[container] Initializing {container_name} on all nodes"\n'
-            f'rm -rf {container_init_done_dir}\n'
-            f'mkdir -p {container_init_done_dir}\n'
-            f'srun --overlap {"--label " if num_nodes > 1 else ""}--unbuffered '
-            f'--nodes={num_nodes} --ntasks-per-node=1 '
-            f'--container-image={shlex.quote(container_image)} '
-            f'--container-name={shlex.quote(container_name)}:create '
-            f'--container-mounts="{container_mounts}" '
-            f'--container-remap-root '
-            f'--no-container-mount-home '
-            f'--container-writable '
-            f'bash -c {container_cmd} &\n'
-            f'CONTAINER_PID=$!\n'
-            f'while true; do\n'
-            f'  num_ready=$(ls -1 {container_init_done_dir} 2>/dev/null | '
-            f'wc -l)\n'
-            f'  if [ "$num_ready" -ge "{num_nodes}" ]; then\n'
-            f'    break\n'
-            f'  fi\n'
-            f'  if ! kill -0 $CONTAINER_PID 2>/dev/null; then\n'
-            f'    echo "[container] ERROR: Container initialization failed."\n'
-            f'    echo "[container] Only $num_ready of {num_nodes}'
-            f' node(s) completed initialization."\n'
-            f'    wait $CONTAINER_PID\n'
-            f'    exit $?\n'
-            f'  fi\n'
-            f'  sleep 1\n'
-            f'done\n'
-            f'echo "[container] Ready in $((SECONDS - CONTAINER_START))s"\n'
-            f'touch {container_marker_file} {ready_signal}')
+
+        if container_runtime == 'podman-hpc':
+            # Podman-HPC: image was already pulled and migrated to shared
+            # scratch on the login node (see _prepare_container_image_on_
+            # login_node above). Workers consume the squashfs directly via
+            # the read-only image store; no per-node pull or migrate
+            # needed.
+            podman_container_name = slurm_utils.podman_hpc_container_name(
+                cluster_name_on_cloud)
+            podman_mount_args = ' '.join(f'-v {m}' for m in mount_paths)
+            container_block = (
+                f'CONTAINER_START=$SECONDS\n'
+                f'srun --nodes={num_nodes} mkdir -p {host_ccache_dir}\n'
+                f'rm -rf {container_init_done_dir}\n'
+                f'mkdir -p {container_init_done_dir}\n'
+                f'echo "[container] Initializing on all nodes"\n'
+                # NOTE: On Cray Slingshot, --overlap srun steps fail with
+                # "Error configuring interconnect" when an --exclusive
+                # sibling step is already holding the allocation (see
+                # SlurmCodeGen setup srun, which uses --network=no_vni for
+                # this reason). This srun runs at cluster provision time
+                # before any --exclusive step exists, so it works as-is. If
+                # we ever start launching --exclusive steps before/alongside
+                # this one, add --network=no_vni here too (same applies to
+                # the Dropbear srun below and _run_via_srun in
+                # command_runner.py).
+                f'srun --overlap --kill-on-bad-exit '
+                f'{"--label " if num_nodes > 1 else ""}--unbuffered '
+                f'--nodes={num_nodes} --ntasks-per-node=1 '
+                f'podman-hpc run --gpu '
+                # Use podman's name-only --env form so SLURM_PROCID is
+                # copied from the per-task env srun sets, not expanded
+                # by the outer batch-step shell (which would always be
+                # 0). Matches the wildcard env trick used by the codegen
+                # for run-time exec.
+                f'--env SLURM_PROCID '
+                f'--env SKYPILOT_NFS_HOME={remote_home_dir} '
+                # Set LD_LIBRARY_PATH so non-login shells (e.g.
+                # `bash -c` from `podman-hpc exec`) can find
+                # libcuda.so.1 (mounted at /usr/lib64 by --gpu) and
+                # CUDA toolkit libs. Login shells get the image's own
+                # value via /root/.profile. --env-merge would be ideal
+                # but podman's expander is buggy (${VAR:+...} always
+                # empty, ${VAR} leaves a CWD-searching trailing colon).
+                f'--env LD_LIBRARY_PATH=/usr/lib64:/usr/local/cuda/lib64 '
+                f'--name {shlex.quote(podman_container_name)} '
+                f'--replace '
+                f'{podman_mount_args} '
+                f'{shlex.quote(container_image)} '
+                f'bash -c {container_cmd} &\n'
+                f'CONTAINER_PID=$!\n'
+                f'while true; do\n'
+                f'  num_ready=$(ls -1 {container_init_done_dir} '
+                f'2>/dev/null | wc -l)\n'
+                f'  if [ "$num_ready" -ge "{num_nodes}" ]; then\n'
+                f'    break\n'
+                f'  fi\n'
+                f'  if ! kill -0 $CONTAINER_PID 2>/dev/null; then\n'
+                f'    echo "[container] ERROR: '
+                f'Container initialization failed."\n'
+                f'    echo "[container] Only $num_ready of {num_nodes}'
+                f' node(s) completed initialization."\n'
+                f'    wait $CONTAINER_PID\n'
+                f'    exit $?\n'
+                f'  fi\n'
+                f'  sleep 1\n'
+                f'done\n'
+                f'echo "[container] Ready in '
+                f'$((SECONDS - CONTAINER_START))s"\n'
+                f'echo {shlex.quote(container_image)} > '
+                f'{container_marker_file}\n'
+                # Append SKY_RUNTIME_DIR and UV_CACHE_DIR to .profile.
+                # Container init already wrote PATH/LD_LIBRARY_PATH inside
+                # the container. We write from the host side because
+                # remote_home_dir is a Python variable not available inside
+                # the container init script.
+                # /root inside the container = skypilot_runtime_dir on host.
+                f'echo "export SKY_RUNTIME_DIR={skypilot_runtime_dir}" '
+                f'>> {skypilot_runtime_dir}/.profile\n'
+                f'echo "export UV_CACHE_DIR='
+                f'{remote_home_dir}/.cache/uv" '
+                f'>> {skypilot_runtime_dir}/.profile\n'
+                f'echo "export SKYPILOT_NFS_HOME='
+                f'{remote_home_dir}" '
+                f'>> {skypilot_runtime_dir}/.profile\n'
+                # Write the host environment as JSON to a file, then
+                # have .profile export it. This makes host vars like
+                # $PROJECTDIR available inside the container via:
+                #   import json, os
+                #   host = json.loads(os.environ['SKYPILOT_HOST_ENV'])
+                f'echo {shlex.quote(json.dumps(remote_env))} '
+                f'> {skypilot_runtime_dir}/.host_env.json\n'
+                f'echo \'export SKYPILOT_HOST_ENV='
+                f'$(cat /root/.host_env.json)\' '
+                f'>> {skypilot_runtime_dir}/.profile\n'
+                f'touch {ready_signal}')
+        else:
+            # Pyxis/Enroot: create a persistent named container, then
+            # reattach via :exec on subsequent srun calls.
+            # Note: /dev/shm is NOT mounted here because enroot handles it:
+            # - If ENROOT_RESTRICT_DEV is set: /dev is restricted but
+            #   /dev/shm is explicitly mounted by the 10-devices.sh hook
+            # - If ENROOT_RESTRICT_DEV is unset: /dev is not restricted, so
+            #   /dev/shm is inherited from the host
+            # See:
+            # https://github.com/NVIDIA/enroot/blob/main/conf/hooks/10-devices.sh
+            container_mounts = ','.join(mount_paths)
+            container_block = (
+                f'srun --nodes={num_nodes} mkdir -p {host_ccache_dir}\n'
+                f'CONTAINER_START=$SECONDS\n'
+                f'echo "[container] Initializing {container_name} '
+                f'on all nodes"\n'
+                f'rm -rf {container_init_done_dir}\n'
+                f'mkdir -p {container_init_done_dir}\n'
+                f'srun --overlap --kill-on-bad-exit '
+                f'{"--label " if num_nodes > 1 else ""}--unbuffered '
+                f'--nodes={num_nodes} --ntasks-per-node=1 '
+                f'--container-image={shlex.quote(container_image)} '
+                f'--container-name={shlex.quote(container_name)}:create '
+                f'--container-mounts="{container_mounts}" '
+                f'--container-remap-root '
+                f'--no-container-mount-home '
+                f'--container-writable '
+                f'bash -c {container_cmd} &\n'
+                f'CONTAINER_PID=$!\n'
+                f'while true; do\n'
+                f'  num_ready=$(ls -1 {container_init_done_dir} '
+                f'2>/dev/null | wc -l)\n'
+                f'  if [ "$num_ready" -ge "{num_nodes}" ]; then\n'
+                f'    break\n'
+                f'  fi\n'
+                f'  if ! kill -0 $CONTAINER_PID 2>/dev/null; then\n'
+                f'    echo "[container] ERROR: '
+                f'Container initialization failed."\n'
+                f'    echo "[container] Only $num_ready of {num_nodes}'
+                f' node(s) completed initialization."\n'
+                f'    wait $CONTAINER_PID\n'
+                f'    exit $?\n'
+                f'  fi\n'
+                f'  sleep 1\n'
+                f'done\n'
+                f'echo "[container] Ready in '
+                f'$((SECONDS - CONTAINER_START))s"\n'
+                f'touch {container_marker_file} {ready_signal}')
+
+    # Read the SkyPilot public key so we can write it to authorized_keys
+    # on the compute node. This is needed for SSH proxy (Dropbear) auth.
+    skypilot_private_key = config.authentication_config.get('ssh_private_key')
+    authorized_keys_block = ''
+    if skypilot_private_key:
+        pub_key_path = f'{skypilot_private_key}.pub'
+        try:
+            with open(os.path.expanduser(pub_key_path), 'r',
+                      encoding='utf-8') as f:
+                skypilot_public_key = f.read().strip()
+            # Write to the host user's authorized_keys (for non-container
+            # sshd) and to the sky cluster home dir (where the batch step
+            # can copy it into /root/.ssh/ for Dropbear).
+            quoted_key = shlex.quote(skypilot_public_key)
+            authorized_keys_block = (
+                f'USER_HOME=$(getent passwd {ssh_user} '
+                f'| cut -d: -f6) && '
+                f'mkdir -p "$USER_HOME/.ssh" && '
+                f'echo {quoted_key} '
+                f'>> "$USER_HOME/.ssh/authorized_keys" && '
+                f'chmod 700 "$USER_HOME/.ssh" && '
+                f'chmod 600 "$USER_HOME/.ssh/authorized_keys" && '
+                f'mkdir -p {sky_cluster_home_dir}/.ssh && '
+                f'echo {quoted_key} '
+                f'>> {sky_cluster_home_dir}/.ssh/authorized_keys && '
+                f'chmod 700 {sky_cluster_home_dir}/.ssh && '
+                f'chmod 600 {sky_cluster_home_dir}/.ssh/authorized_keys')
+        except FileNotFoundError:
+            logger.warning(f'SkyPilot public key not found at {pub_key_path}.'
+                           ' SSH proxy may not work.')
 
     # By default stdout and stderr will be written to $HOME/slurm-%j.out
     # (because we invoke sbatch from $HOME). Redirect elsewhere to not pollute
     # the home directory.
     mem_directive = ''
-    if float(resources['memory']) > 0:
+    if (resources.get('memory') is not None and float(resources['memory']) > 0):
         # Memory is in MB to support fractional GB values (e.g. 0.5GB ->
         # 512M), since Slurm's --mem requires integer values per unit.
         # Slurm's M suffix means MiB (1G = 1024M), matching SkyPilot's
@@ -567,7 +1118,7 @@ echo "[container-init] Packages installed in $((SECONDS - INIT_START))s"
 #SBATCH --wait-all-nodes=1
 # Let the job be terminated rather than requeued implicitly.
 #SBATCH --no-requeue
-#SBATCH --cpus-per-task={int(resources["cpus"])}
+{f'#SBATCH --cpus-per-task={int(resources["cpus"])}' + chr(10) if resources.get("cpus") is not None else ''}\
 {mem_directive}{gpu_directive}{custom_sbatch_directives}
 
 # Cleanup function to remove cluster dirs on job termination.
@@ -585,12 +1136,25 @@ cleanup() {{
     # When container_scope=job, named containers are removed automatically
     # at the end of the Slurm job, see: https://github.com/NVIDIA/pyxis/wiki/Setup#slurm-epilog
     srun --nodes={num_nodes} --ntasks-per-node=1 enroot remove -f {shlex.quote(_enroot_container_name_global_scope(cluster_name_on_cloud))} 2>/dev/null || true
-    # Clean up sky runtime directory on each node.
+    # Remove podman-hpc container, if it exists.
+    srun --nodes={num_nodes} --ntasks-per-node=1 podman-hpc rm -f {shlex.quote(slurm_utils.podman_hpc_container_name(cluster_name_on_cloud))} 2>/dev/null || true
+    # Clean up sky runtime directory on each node. Files created
+    # inside the rootless podman container (e.g. /root/.uv/python/*)
+    # are owned by a host subuid that the user can't rm directly,
+    # so we run rm inside `podman-hpc unshare` (which maps the
+    # current user back to uid 0 within their subuid range), and
+    # fall back to plain rm for non-podman-hpc paths.
     # NOTE: We can do this because --nodes for both this srun and the
     # sbatch is the same number. Otherwise, there are no guarantees
     # that this srun will run on the same subset of nodes as the srun
     # that created the sky directories.
-    srun --nodes={num_nodes} rm -rf {skypilot_runtime_dir}
+    srun --nodes={num_nodes} bash -c '\
+        if command -v podman-hpc >/dev/null 2>&1; then \
+            podman-hpc unshare rm -rf {skypilot_runtime_dir} 2>/dev/null || \
+                rm -rf {skypilot_runtime_dir} 2>/dev/null || true; \
+        else \
+            rm -rf {skypilot_runtime_dir} 2>/dev/null || true; \
+        fi'
     rm -rf {sky_cluster_home_dir}
     exit $saved_exit
 }}
@@ -601,9 +1165,31 @@ trap cleanup EXIT
 trap 'exit 0' TERM
 
 # Create sky home directory and subdirectories for the cluster.
-mkdir -p {sky_cluster_home_dir}/sky_logs {sky_cluster_home_dir}/sky_workdir {sky_cluster_home_dir}/.sky
-# Create sky runtime directory on each node.
-srun --nodes={num_nodes} mkdir -p {skypilot_runtime_dir}
+mkdir -p {sky_cluster_home_dir}/sky_logs {sky_cluster_home_dir}/sky_workdir {sky_cluster_home_dir}/sky_templates {sky_cluster_home_dir}/.sky
+# Remove stale ready signal from a previous job on the same cluster name.
+# Without this, _wait_for_job_ready finds the old file and returns before
+# the container is actually initialized.
+rm -f {ready_signal}
+# Clean any leftover runtime dir from a previous job on the same node
+# (e.g. a zombie job whose cleanup trap never ran), then recreate it.
+# This prevents stale miniconda/venv dirs from breaking setup.
+# Files created inside a rootless podman container are owned by a host
+# subuid the user can't rm directly, so we use `podman-hpc unshare`
+# (which maps the user back to uid 0 within their subuid range) and
+# fall back to plain rm for non-podman-hpc paths.
+srun --nodes={num_nodes} bash -c '\
+    if command -v podman-hpc >/dev/null 2>&1; then \
+        podman-hpc unshare rm -rf {skypilot_runtime_dir} 2>/dev/null || \
+            rm -rf {skypilot_runtime_dir} 2>/dev/null || true; \
+    else \
+        rm -rf {skypilot_runtime_dir} 2>/dev/null || true; \
+    fi'
+# Create sky runtime directory on each node, including .sky/sky_app
+# which is needed under the runtime dir for podman-hpc (where the
+# runtime dir is mounted as /root inside the container).
+srun --nodes={num_nodes} mkdir -p {skypilot_runtime_dir}/.sky/sky_app
+# Set up authorized_keys for SSH proxy (Dropbear) authentication.
+{authorized_keys_block}
 # Marker file to indicate we're in a Slurm cluster.
 touch {slurm_marker_file}
 # Store proctrack type for task executor to read.
@@ -612,7 +1198,9 @@ echo '{proctrack_type or "unknown"}' > {sky_cluster_home_dir}/{skylet_constants.
 touch {sky_cluster_home_dir}/.hushlogin
 {container_block}
 {f'touch {ready_signal}' if container_image is None else ''}
-{'sleep infinity' if container_image is None else 'wait'}
+{_sbatch_keep_alive_block(container_image, proctrack_type, container_runtime,
+                          sky_cluster_home_dir, skypilot_runtime_dir,
+                          cluster_name_on_cloud, num_nodes)}
 """
     # fmt: on
     # pylint: enable=line-too-long
@@ -627,7 +1215,8 @@ touch {sky_cluster_home_dir}/.hushlogin
         'Failed to create provision scripts directory on login node.',
         stderr=f'{stdout}\n{stderr}')
     # Rsync the provision script to the login node
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.sh', delete=True) as f:
+    with tempfile.NamedTemporaryFile(  # type: ignore[assignment]
+            mode='w', suffix='.sh', delete=True) as f:
         f.write(provision_script)
         f.flush()
         src_path = f.name
@@ -639,8 +1228,14 @@ touch {sky_cluster_home_dir}/.hushlogin
                  f'{partition} for cluster {cluster_name_on_cloud} '
                  f'with {num_nodes} nodes')
 
-    _wait_for_job_nodes(client, job_id, provision_timeout, partition,
-                        _on_pending)
+    _wait_for_job_nodes(tracker,
+                        client,
+                        job_id,
+                        provision_timeout,
+                        partition,
+                        _on_pending,
+                        poll_interval=poll_interval,
+                        sbatch_log_dir=sbatch_log_base_dir)
     nodes, _ = client.get_job_nodes(job_id)
     # Reset spinner since nodes are now allocated
     rich_utils.force_update_status(
@@ -674,10 +1269,11 @@ touch {sky_cluster_home_dir}/.hushlogin
     try:
         _wait_for_job_ready(
             login_node_runner,
-            client,
+            tracker,
             job_id,
             ready_signal,
             slurm_log,
+            poll_interval=poll_interval,
         )
     except (RuntimeError, exceptions.CommandError) as e:
         _, stdout, _ = login_node_runner.run(f'cat {slurm_log} 2>/dev/null',
@@ -712,12 +1308,13 @@ def query_instances(
 
     ssh_config_dict = provider_config['ssh']
     ssh_host = ssh_config_dict['hostname']
-    ssh_port = int(ssh_config_dict['port'])
-    ssh_user = ssh_config_dict['user']
+    ssh_port = int(ssh_config_dict.get('port', 22))
+    ssh_user = ssh_config_dict.get('user')
     ssh_key = ssh_config_dict.get('private_key', None)
     ssh_proxy_command = ssh_config_dict.get('proxycommand', None)
     ssh_proxy_jump = ssh_config_dict.get('proxyjump', None)
     identities_only = ssh_config_dict.get('identities_only', False)
+    ssh_certificate_file = ssh_config_dict.get('certificate_file', None)
 
     client = slurm.SlurmClient(
         ssh_host,
@@ -727,6 +1324,7 @@ def query_instances(
         ssh_proxy_command=ssh_proxy_command,
         ssh_proxy_jump=ssh_proxy_jump,
         identities_only=identities_only,
+        ssh_certificate_file=ssh_certificate_file,
     )
 
     # Map Slurm job states to SkyPilot ClusterStatus
@@ -734,50 +1332,59 @@ def query_instances(
     # https://slurm.schedmd.com/squeue.html#SECTION_JOB-STATE-CODES
     # TODO(kevin): Include more states here.
     status_map = {
-        'pending': status_lib.ClusterStatus.INIT,
-        'running': status_lib.ClusterStatus.UP,
-        'completing': status_lib.ClusterStatus.UP,
-        'completed': None,
-        'cancelled': None,
+        'PENDING': status_lib.ClusterStatus.INIT,
+        'RUNNING': status_lib.ClusterStatus.UP,
+        'COMPLETING': status_lib.ClusterStatus.UP,
+        'COMPLETED': None,
+        'CANCELLED': None,
         # NOTE: Jobs that get cancelled (from sky down) will go to failed state
         # with the reason 'NonZeroExitCode' and remain in the squeue output for
         # a while.
-        'failed': None,
-        'node_fail': None,
+        'FAILED': None,
+        'NODE_FAIL': None,
     }
+
+    tracker = client.job_tracker(cluster_name_on_cloud)
+    tracker.poll()
 
     statuses: Dict[str, Tuple[Optional[status_lib.ClusterStatus],
                               Optional[str]]] = {}
-    for state, sky_status in status_map.items():
-        jobs = client.query_jobs(
-            cluster_name_on_cloud,
-            [state],
-        )
+    for job_id_str in tracker.jobs():
+        info = tracker.job_info(job_id_str)
+        if info is None:
+            continue
+        sky_status = status_map.get(info.state) if info.state else None
 
-        for job_id in jobs:
-            if state in ('pending', 'failed', 'node_fail', 'cancelled',
-                         'completed'):
-                reason = client.get_job_reason(job_id)
-                if non_terminated_only and sky_status is None:
-                    # TODO(kevin): For better UX, we should also find out
-                    # which node(s) exactly that failed if it's a node_fail
-                    # state.
-                    logger.debug(f'Job {job_id} is terminated, but '
-                                 'query_instances is called with '
-                                 f'non_terminated_only=True. State: {state}, '
-                                 f'Reason: {reason}')
-                    continue
-                statuses[job_id] = (sky_status, reason)
-            else:
-                nodes, _ = client.get_job_nodes(job_id)
-                for node in nodes:
-                    instance_id = slurm_utils.instance_id(job_id, node)
-                    statuses[instance_id] = (sky_status, None)
+        if info.state in ('PENDING', 'FAILED', 'NODE_FAIL', 'CANCELLED',
+                          'COMPLETED'):
+            if non_terminated_only and sky_status is None:
+                # TODO(kevin): For better UX, we should also find out
+                # which node(s) exactly that failed if it's a node_fail
+                # state.
+                logger.debug(f'Job {info.job_id} is terminated, but '
+                             'query_instances is called with '
+                             f'non_terminated_only=True. '
+                             f'State: {info.state}, '
+                             f'Reason: {info.reason}')
+                continue
+            statuses[info.job_id] = (sky_status, info.reason)
+        else:
+            try:
+                nodes, _ = client.get_job_nodes(info.job_id)
+            except RuntimeError:
+                # Race: job terminated between poll() and get_job_nodes().
+                # Treat as terminated — the next poll will see the final state.
+                logger.debug(
+                    f'Job {info.job_id} has no nodes (likely just terminated)')
+                continue
+            for node in nodes:
+                instance_id = slurm_utils.instance_id(info.job_id, node)
+                statuses[instance_id] = (sky_status, None)
 
-        # TODO(kevin): Query sacct too to get more historical job info.
-        # squeue only includes completed jobs that finished in the last
-        # MinJobAge seconds (default 300s). Or could be earlier if it
-        # reaches MaxJobCount first (default 10_000).
+    # TODO(kevin): Query sacct too to get more historical job info.
+    # squeue only includes completed jobs that finished in the last
+    # MinJobAge seconds (default 300s). Or could be earlier if it
+    # reaches MaxJobCount first (default 10_000).
 
     return statuses
 
@@ -801,7 +1408,6 @@ def get_cluster_info(
         region: str,
         cluster_name_on_cloud: str,
         provider_config: Optional[Dict[str, Any]] = None) -> common.ClusterInfo:
-    del region
     assert provider_config is not None, cluster_name_on_cloud
 
     # The SSH host is the remote machine running slurmctld daemon.
@@ -810,12 +1416,13 @@ def get_cluster_info(
     # https://slurm.schedmd.com/multi_cluster.html.
     ssh_config_dict = provider_config['ssh']
     ssh_host = ssh_config_dict['hostname']
-    ssh_port = int(ssh_config_dict['port'])
-    ssh_user = ssh_config_dict['user']
+    ssh_port = int(ssh_config_dict.get('port', 22))
+    ssh_user = ssh_config_dict.get('user')
     ssh_key = ssh_config_dict.get('private_key', None)
     ssh_proxy_command = ssh_config_dict.get('proxycommand', None)
     ssh_proxy_jump = ssh_config_dict.get('proxyjump', None)
     identities_only = ssh_config_dict.get('identities_only', False)
+    ssh_certificate_file = ssh_config_dict.get('certificate_file', None)
 
     client = slurm.SlurmClient(
         ssh_host,
@@ -825,13 +1432,16 @@ def get_cluster_info(
         ssh_proxy_command=ssh_proxy_command,
         ssh_proxy_jump=ssh_proxy_jump,
         identities_only=identities_only,
+        ssh_certificate_file=ssh_certificate_file,
     )
 
     # Find running job for this cluster
-    running_jobs = client.query_jobs(
-        cluster_name_on_cloud,
-        ['running'],
-    )
+    tracker = client.job_tracker(cluster_name_on_cloud)
+    tracker.poll()
+    running_jobs = [
+        j for j in tracker.jobs()
+        if (tracker.job_info(j) or _EMPTY_JOB_INFO).state == 'RUNNING'
+    ]
 
     if not running_jobs:
         # No running jobs found - cluster may be in pending or terminated state
@@ -841,13 +1451,41 @@ def get_cluster_info(
             provider_name='slurm',
             provider_config=provider_config,
         )
-    assert len(running_jobs) == 1, (
-        f'Multiple running jobs found for cluster {cluster_name_on_cloud}: '
-        f'{running_jobs}')
+
+    if len(running_jobs) > 1:
+        # A relaunch of the same cluster name can momentarily leave more than
+        # one running job for the deterministic cluster_name_on_cloud (e.g. an
+        # old job has not fully exited when a new sbatch starts running). A
+        # status query must not crash here, so warn and pick the newest job.
+        # Slurm job IDs are monotonically increasing, so the largest numeric
+        # ID is the most recent submission.
+        def _job_id_sort_key(job: str) -> int:
+            try:
+                # Handle array/het job IDs like "123_4" or "123+0" by sorting
+                # on the leading numeric component.
+                return int(job.split('_')[0].split('+')[0])
+            except ValueError:
+                return -1
+
+        running_jobs = sorted(running_jobs, key=_job_id_sort_key, reverse=True)
+        logger.warning(
+            f'Multiple running jobs found for cluster {cluster_name_on_cloud}: '
+            f'{running_jobs}. Using the newest one ({running_jobs[0]}).')
 
     job_id = running_jobs[0]
     # Running jobs should already have nodes allocated
     nodes, node_ips = client.get_job_nodes(job_id)
+
+    # Expose the per-cluster runtime dir so the backend can build paths
+    # (e.g. for sky_app/sky_job_*) that resolve identically on the host
+    # and inside the podman-hpc container, where HOME differs but the
+    # runtime dir is bind-mounted at the same absolute path in both.
+    tmpdir = skypilot_config.get_effective_region_config(cloud='slurm',
+                                                         region=region,
+                                                         keys=('tmpdir',),
+                                                         default_value=None)
+    provider_config['skypilot_runtime_dir'] = _skypilot_runtime_dir(
+        tmpdir, cluster_name_on_cloud)
 
     instances = {
         f'{slurm_utils.instance_id(job_id, node)}': [
@@ -908,11 +1546,12 @@ def terminate_instances(
         ssh_config_dict = provider_config['ssh']
         ssh_host = ssh_config_dict['hostname']
         ssh_port = int(ssh_config_dict['port'])
-        ssh_user = ssh_config_dict['user']
+        ssh_user = ssh_config_dict.get('user')
         ssh_private_key = ssh_config_dict.get('private_key', None)
         ssh_proxy_command = ssh_config_dict.get('proxycommand', None)
         ssh_proxy_jump = ssh_config_dict.get('proxyjump', None)
         identities_only = ssh_config_dict.get('identities_only', False)
+        ssh_certificate_file = ssh_config_dict.get('certificate_file', None)
 
         client = slurm.SlurmClient(
             ssh_host,
@@ -922,41 +1561,56 @@ def terminate_instances(
             ssh_proxy_command=ssh_proxy_command,
             ssh_proxy_jump=ssh_proxy_jump,
             identities_only=identities_only,
+            ssh_certificate_file=ssh_certificate_file,
         )
-    jobs_state = client.get_jobs_state_by_name(cluster_name_on_cloud)
-    if not jobs_state:
+    tracker = client.job_tracker(cluster_name_on_cloud)
+    tracker.poll()
+    # The job cache is populated from `squeue --states all`, which retains
+    # terminal jobs (COMPLETED/FAILED/CANCELLED/...) for up to MinJobAge
+    # (~300s). A relaunch of the same cluster name can therefore leave a
+    # lingering terminal job alongside a fresh active one, so we must not
+    # assume a single cached job here. Filter to active (non-terminal,
+    # non-completing) jobs to decide whether scancel is needed.
+    job_ids = tracker.jobs()
+    if not job_ids:
         logger.debug(f'Job for cluster {cluster_name_on_cloud} not found, '
                      'it may have been terminated.')
         return
-    assert len(jobs_state) == 1, (
-        f'Multiple jobs found for cluster {cluster_name_on_cloud}: {jobs_state}'
-    )
 
-    job_state = jobs_state[0].strip()
     # Terminal states where scancel is not needed or will fail.
     terminal_states = {
         'COMPLETED', 'CANCELLED', 'FAILED', 'TIMEOUT', 'NODE_FAIL', 'PREEMPTED',
         'SPECIAL_EXIT'
     }
-    if job_state in terminal_states:
+    active_jobs = [
+        j for j in job_ids
+        if (tracker.job_info(j) or _EMPTY_JOB_INFO).state not in terminal_states
+    ]
+    if not active_jobs:
         logger.debug(
-            f'Job for cluster {cluster_name_on_cloud} is already in a terminal '
-            f'state {job_state}. No action needed.')
+            f'All jobs for cluster {cluster_name_on_cloud} are already in a '
+            'terminal state. No action needed.')
         return
 
-    if job_state in ('PENDING', 'CONFIGURING'):
-        # For pending/configuring jobs, cancel without signal to avoid hangs.
-        client.cancel_jobs_by_name(cluster_name_on_cloud, signal=None)
-    elif job_state == 'COMPLETING':
-        # Job is already being terminated. No action needed.
+    completing_jobs = [
+        j for j in active_jobs
+        if (tracker.job_info(j) or _EMPTY_JOB_INFO).state == 'COMPLETING'
+    ]
+    if len(completing_jobs) == len(active_jobs):
+        # All active jobs are already being terminated. No action needed.
         logger.debug(
             f'Job for cluster {cluster_name_on_cloud} is already completing. '
             'No action needed.')
     else:
-        # For other states (e.g., RUNNING, SUSPENDED), send a TERM signal.
-        client.cancel_jobs_by_name(cluster_name_on_cloud,
-                                   signal='TERM',
-                                   full=True)
+        # Plain scancel (no --signal) tells Slurm to actually cancel the job:
+        # it sends SIGTERM, waits the configured KillWait grace period, then
+        # SIGKILL. Note: scancel --signal TERM only delivers the signal
+        # without cancelling the job — the job stays RUNNING if processes
+        # survive SIGTERM.
+        client.cancel_jobs_by_name(cluster_name_on_cloud)
+
+    # Invalidate cached SSH-derived values for this cluster.
+    invalidate_command_runner_cache(cluster_name_on_cloud)
 
 
 def open_ports(
@@ -991,6 +1645,44 @@ def _build_pyxis_args(cluster_name_on_cloud: str) -> str:
     return f'--container-remap-root --container-name={quoted_name}:exec'
 
 
+def _build_podman_hpc_args(cluster_name_on_cloud: str,
+                           remote_home_dir: str) -> str:
+    """Build podman-hpc exec args for srun.
+
+    Uses 'podman-hpc exec' to run commands inside the persistent
+    container started during provisioning (with sleep infinity).
+    This mirrors Pyxis's :exec pattern.
+    """
+    container_name = slurm_utils.podman_hpc_container_name(
+        cluster_name_on_cloud)
+    return (f'podman-hpc exec -i '
+            f'--env TMPDIR=/tmp '
+            f'--env SKYPILOT_NFS_HOME={remote_home_dir} '
+            f'{shlex.quote(container_name)}')
+
+
+# Cache for SSH-derived values in get_command_runners(). These values
+# (remote_home_dir, workdir, tmpdir, has_container) are static for the
+# lifetime of a cluster, so we cache them to avoid SSH round-trips on
+# every call.
+# Keyed by (slurm_cluster_name, cluster_name_on_cloud) so that a single
+# sky launch failing over between Slurm clusters (e.g. a6o → a6n) does
+# not reuse the previous cluster's remote_home_dir / workdir / tmpdir.
+_command_runner_cache: Dict[Tuple[Optional[str], str], Dict[str, Any]] = {}
+_command_runner_cache_lock = threading.Lock()
+
+
+def invalidate_command_runner_cache(cluster_name_on_cloud: str) -> None:
+    """Invalidate the cached SSH-derived values for a cluster.
+
+    Call this when a cluster is torn down or reprovisioned.
+    """
+    with _command_runner_cache_lock:
+        for key in list(_command_runner_cache.keys()):
+            if key[1] == cluster_name_on_cloud:
+                _command_runner_cache.pop(key, None)
+
+
 def get_command_runners(
     cluster_info: common.ClusterInfo,
     **credentials: Dict[str, Any],
@@ -1022,13 +1714,15 @@ def get_command_runners(
     login_node_ssh_config = provider_config['ssh']
     login_node_ssh_hostname = login_node_ssh_config['hostname']
     login_node_ssh_port = int(login_node_ssh_config.get('port', 22))
-    login_node_ssh_user = login_node_ssh_config['user']
+    login_node_ssh_user = login_node_ssh_config.get('user')
     login_node_ssh_private_key = login_node_ssh_config.get('private_key', None)
     login_node_ssh_proxy_command = login_node_ssh_config.get(
         'proxycommand', None)
     login_node_ssh_proxy_jump = login_node_ssh_config.get('proxyjump', None)
     login_node_identities_only = login_node_ssh_config.get(
         'identities_only', False)
+    login_node_ssh_certificate_file = login_node_ssh_config.get(
+        'certificate_file', None)
     # For Slurm, multiple SkyPilot clusters may share the same underlying
     # Slurm login node. By using a fixed ssh_control_name ('__default__'),
     # we ensure that all connections to the same login node reuse the same
@@ -1039,45 +1733,78 @@ def get_command_runners(
     # collisions between different Slurm clusters.
     ssh_control_name = command_runner.DEFAULT_SSH_CONTROL_NAME
 
-    client = slurm.SlurmClient(
-        login_node_ssh_hostname,
-        login_node_ssh_port,
-        login_node_ssh_user,
-        login_node_ssh_private_key,
-        ssh_proxy_command=login_node_ssh_proxy_command,
-        ssh_proxy_jump=login_node_ssh_proxy_jump,
-        identities_only=login_node_identities_only,
-    )
-    remote_home_dir = client.get_remote_home_dir()
+    # Use cached SSH-derived values if available. These values (home dir,
+    # env vars, container marker) are static for the lifetime of a cluster.
+    cache_key = (provider_config.get('cluster'), cluster_name_on_cloud)
+    with _command_runner_cache_lock:
+        cached = _command_runner_cache.get(cache_key)
 
-    slurm_cluster_name = provider_config.get('cluster')
-    workdir = skypilot_config.get_effective_region_config(
-        cloud='slurm',
-        region=slurm_cluster_name,
-        keys=('workdir',),
-        default_value=None)
-    tmpdir = skypilot_config.get_effective_region_config(
-        cloud='slurm',
-        region=slurm_cluster_name,
-        keys=('tmpdir',),
-        default_value=None)
-    if workdir is not None or tmpdir is not None:
-        remote_env = client.get_env()
-        if workdir is not None:
-            workdir = slurm_utils.expand_path_vars(workdir, remote_env)
-        if tmpdir is not None:
-            tmpdir = slurm_utils.expand_path_vars(tmpdir, remote_env)
+    if cached is not None:
+        remote_home_dir = cached['remote_home_dir']
+        workdir = cached['workdir']
+        tmpdir = cached['tmpdir']
+        has_container = cached['has_container']
+    else:
+        client = slurm.SlurmClient(
+            login_node_ssh_hostname,
+            login_node_ssh_port,
+            login_node_ssh_user,
+            login_node_ssh_private_key,
+            ssh_proxy_command=login_node_ssh_proxy_command,
+            ssh_proxy_jump=login_node_ssh_proxy_jump,
+            identities_only=login_node_identities_only,
+            ssh_certificate_file=login_node_ssh_certificate_file,
+        )
+        remote_home_dir = client.get_remote_home_dir()
+
+        slurm_cluster_name = provider_config.get('cluster')
+        workdir = skypilot_config.get_effective_region_config(
+            cloud='slurm',
+            region=slurm_cluster_name,
+            keys=('workdir',),
+            default_value=None)
+        tmpdir = skypilot_config.get_effective_region_config(
+            cloud='slurm',
+            region=slurm_cluster_name,
+            keys=('tmpdir',),
+            default_value=None)
+        if workdir is not None or tmpdir is not None:
+            remote_env = client.get_env()
+            if workdir is not None:
+                workdir = slurm_utils.expand_path_vars(workdir, remote_env)
+            if tmpdir is not None:
+                tmpdir = slurm_utils.expand_path_vars(tmpdir, remote_env)
+
+        sky_base_dir = workdir if workdir is not None else remote_home_dir
+        assert os.path.isabs(sky_base_dir), (
+            f'sky_base_dir must be absolute, got: {sky_base_dir}')
+        sky_cluster_home_dir = _sky_cluster_home_dir(sky_base_dir,
+                                                     cluster_name_on_cloud)
+        container_marker = (f'{sky_cluster_home_dir}/'
+                            f'{slurm_utils.SLURM_CONTAINER_MARKER_FILE}')
+        has_container = client.check_file_exists(container_marker)
+
+        with _command_runner_cache_lock:
+            _command_runner_cache[cache_key] = {
+                'remote_home_dir': remote_home_dir,
+                'workdir': workdir,
+                'tmpdir': tmpdir,
+                'has_container': has_container,
+            }
 
     sky_base_dir = workdir if workdir is not None else remote_home_dir
     assert os.path.isabs(sky_base_dir), (
         f'sky_base_dir must be absolute, got: {sky_base_dir}')
     sky_cluster_home_dir = _sky_cluster_home_dir(sky_base_dir,
                                                  cluster_name_on_cloud)
-    container_marker = (
-        f'{sky_cluster_home_dir}/{slurm_utils.SLURM_CONTAINER_MARKER_FILE}')
-    has_container = client.check_file_exists(container_marker)
-    container_args = _build_pyxis_args(
-        cluster_name_on_cloud) if has_container else None
+    container_runtime = provider_config.get('container_runtime', None)
+    container_args = None
+    if has_container:
+        if container_runtime == 'podman-hpc':
+            container_args = _build_podman_hpc_args(cluster_name_on_cloud,
+                                                    remote_home_dir)
+        else:
+            container_args = _build_pyxis_args(cluster_name_on_cloud)
 
     runners = [
         # Note: For Slurm, the external IP for all instances is the same,
@@ -1094,10 +1821,13 @@ def get_command_runners(
             ssh_proxy_jump=login_node_ssh_proxy_jump,
             ssh_proxy_command=login_node_ssh_proxy_command,
             ssh_control_name=ssh_control_name,
+            force_control_master=True,
             container_args=container_args,
             enable_interactive_auth=True,
             # Allow ssh-agent and default key fallback for Slurm.
-            disable_identities_only=True) for instance_info in instances
+            disable_identities_only=True,
+            ssh_certificate_file=login_node_ssh_certificate_file,
+        ) for instance_info in instances
     ]
 
     return runners
