@@ -697,55 +697,70 @@ def _policy_server(policy: str) -> Iterator[str]:
     if env.get('PYTHONPATH'):
         pypath = pypath + ':' + env['PYTHONPATH']
     env['PYTHONPATH'] = pypath
+    # Capture the server's output to a temp file, NOT a PIPE. The server is
+    # long-lived and (being a SkyPilot process) can emit far more than the OS
+    # pipe buffer (~64KB) while the test holds the connection open. An
+    # undrained PIPE would block the server on write and deadlock the test; a
+    # regular file never blocks the writer.
+    log_file = tempfile.NamedTemporaryFile(prefix='policy-server-',
+                                           suffix='.log',
+                                           delete=False)
     proc = subprocess.Popen(
         f'python {POLICY_PATH}/example_server/dynamic_policy_server.py --port {port} --policy {policy}',
         shell=True,
         env=env,
-        stdout=subprocess.PIPE,
+        stdout=log_file,
         stderr=subprocess.STDOUT)
+
+    def _server_output() -> str:
+        try:
+            with open(log_file.name, 'rb') as f:
+                return f.read().decode('utf-8', errors='replace')
+        except OSError:
+            return ''
+
+    def _reap() -> None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
     start_time = time.time()
     server_ready = False
-    while time.time() - start_time < _POLICY_SERVER_STARTUP_TIMEOUT:
-        # Fail fast if the server process exited before becoming ready (e.g.
-        # an import error), instead of waiting for the full timeout.
-        if proc.poll() is not None:
-            output = ''
-            if proc.stdout is not None:
-                output = proc.stdout.read().decode('utf-8', errors='replace')
-            raise RuntimeError(
-                f'Policy server on port {port} exited early with code '
-                f'{proc.returncode}. Output:\n{output}')
-        try:
-            response = requests.get(f'http://localhost:{port}', timeout=1.0)
-            if response.status_code == 200:
-                server_ready = True
-                break
-        except (requests.exceptions.RequestException,
-                requests.exceptions.ConnectionError):
-            pass
-        time.sleep(0.1)
-
-    if not server_ready:
-        proc.terminate()
-        try:
-            output = proc.communicate(timeout=5)[0]
-            output = (output or b'').decode('utf-8', errors='replace')
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            output = ''
-        raise RuntimeError(
-            f'Policy server on port {port} failed to start within '
-            f'{_POLICY_SERVER_STARTUP_TIMEOUT} seconds. Output:\n{output}')
     try:
+        while time.time() - start_time < _POLICY_SERVER_STARTUP_TIMEOUT:
+            # Fail fast if the server process exited before becoming ready
+            # (e.g. an import error), instead of waiting for the full timeout.
+            if proc.poll() is not None:
+                raise RuntimeError(
+                    f'Policy server on port {port} exited early with code '
+                    f'{proc.returncode}. Output:\n{_server_output()}')
+            try:
+                response = requests.get(f'http://localhost:{port}', timeout=1.0)
+                if response.status_code == 200:
+                    server_ready = True
+                    break
+            except (requests.exceptions.RequestException,
+                    requests.exceptions.ConnectionError):
+                pass
+            time.sleep(0.1)
+
+        if not server_ready:
+            _reap()
+            raise RuntimeError(
+                f'Policy server on port {port} failed to start within '
+                f'{_POLICY_SERVER_STARTUP_TIMEOUT} seconds. '
+                f'Output:\n{_server_output()}')
         yield f'http://localhost:{port}'
     finally:
-        proc.terminate()
-        # Reap the process and close pipes to avoid resource leaks/zombies.
+        _reap()
+        log_file.close()
         try:
-            proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
+            os.unlink(log_file.name)
+        except OSError:
+            pass
 
 
 def test_restful_policy_server(add_example_policy_paths, task):
