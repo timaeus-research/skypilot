@@ -44,7 +44,15 @@ function LayoutContent({ children, highlighted }) {
   const isMobile = useMobile();
   const { reportUpgrade, clearUpgrade } = useUpgradeDetection();
   const [pluginsSettled, setPluginsSettled] = useState(
-    () => typeof window !== 'undefined' && window[PLUGINS_SETTLED_FLAG] === true
+    () =>
+      typeof window !== 'undefined' &&
+      (window[PLUGINS_SETTLED_FLAG] === true ||
+        // PluginProvider sets this synchronously when bootstrap finishes
+        // (including when there are no plugins to load). On most navigations
+        // bootstrap already happened during the initial app load, so we can
+        // render synchronously instead of blocking the page — and its data
+        // fetch — behind the safety timeout below.
+        window.__skyDashboardPluginsLoaded === true)
   );
 
   // Install the fetch interceptor on mount
@@ -66,6 +74,16 @@ function LayoutContent({ children, highlighted }) {
       }
       setPluginsSettled(true);
     };
+    // Bootstrap may have finished before this effect attached its listeners
+    // (the events fire once and don't replay). Check the synchronous flag so
+    // we settle immediately instead of eating the full safety timeout.
+    if (
+      typeof window !== 'undefined' &&
+      window.__skyDashboardPluginsLoaded === true
+    ) {
+      settle();
+      return undefined;
+    }
     const timer = setTimeout(settle, 1000);
     const handler = () => {
       clearTimeout(timer);
