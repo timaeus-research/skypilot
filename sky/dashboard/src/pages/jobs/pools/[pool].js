@@ -9,8 +9,10 @@ import {
   ChevronRight,
   Copy,
   Check,
+  FileSearchIcon,
+  RotateCwIcon,
 } from 'lucide-react';
-import { getPoolStatus } from '@/data/connectors/jobs';
+import { getPoolStatus, streamPoolLogs } from '@/data/connectors/jobs';
 import dashboardCache from '@/lib/cache';
 import {
   getJobStatusCounts,
@@ -23,7 +25,9 @@ import {
   formatDuration,
   CustomTooltip as Tooltip,
   NonCapitalizedTooltip,
+  LogFilter,
 } from '@/components/utils';
+import { useLogStreamer } from '@/hooks/useLogStreamer';
 import { UI_CONFIG } from '@/lib/config';
 import { StatusBadge, getStatusStyle } from '@/components/elements/StatusBadge';
 import { formatYaml } from '@/lib/yamlUtils';
@@ -37,7 +41,28 @@ import {
   TableCell,
 } from '@/components/ui/table';
 import { Button } from '@/components/ui/button';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
 import { buildFilterUrl } from '@/components/shared/FilterSystem';
+
+const CONTROLLER_LOGS_EXPANDED_KEY = 'skypilot-pool-controller-logs-expanded';
+
+function scrollToSection(sectionId) {
+  // Double RAF so the section is rendered before scrolling.
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      const section = document.getElementById(sectionId);
+      if (section) {
+        section.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    });
+  });
+}
 
 function UsedByJobsCell({ usedBy }) {
   const MAX_DISPLAY = 2;
@@ -135,6 +160,27 @@ export default function PoolDetailPage() {
 
   // Entrypoint state
   const [isEntrypointCopied, setIsEntrypointCopied] = useState(false);
+
+  // Logs state
+  const [selectedWorkerId, setSelectedWorkerId] = useState(null);
+  const [workerLogsRefreshFlag, setWorkerLogsRefreshFlag] = useState(0);
+  const [controllerLogsRefreshFlag, setControllerLogsRefreshFlag] = useState(0);
+  const [isControllerLogsExpanded, setIsControllerLogsExpanded] = useState(
+    () => {
+      if (typeof window !== 'undefined') {
+        return localStorage.getItem(CONTROLLER_LOGS_EXPANDED_KEY) === 'true';
+      }
+      return false;
+    }
+  );
+
+  const toggleControllerLogsExpanded = () => {
+    const newValue = !isControllerLogsExpanded;
+    setIsControllerLogsExpanded(newValue);
+    if (typeof window !== 'undefined') {
+      localStorage.setItem(CONTROLLER_LOGS_EXPANDED_KEY, String(newValue));
+    }
+  };
 
   const fetchPoolData = React.useCallback(
     async (isRefresh = false) => {
@@ -307,6 +353,82 @@ export default function PoolDetailPage() {
   useEffect(() => {
     setCurrentPage(1);
   }, [showFailedWorkers, sortConfig]);
+
+  // All worker IDs (including terminated/failed ones), for the log selector.
+  const workerIds = useMemo(() => {
+    if (!poolData || !poolData.replica_info) return [];
+    return poolData.replica_info
+      .map((worker) => worker.replica_id)
+      .filter((id) => id != null)
+      .sort((a, b) => a - b);
+  }, [poolData]);
+
+  const workerLogsStreamArgs = useMemo(
+    () => ({
+      poolName,
+      workerId: selectedWorkerId,
+    }),
+    [poolName, selectedWorkerId]
+  );
+
+  const controllerLogsStreamArgs = useMemo(
+    () => ({
+      poolName,
+      controller: true,
+    }),
+    [poolName]
+  );
+
+  const {
+    lines: workerLogs,
+    isLoading: workerLogsLoading,
+    hasReceivedFirstChunk: hasReceivedWorkerLogChunk,
+  } = useLogStreamer({
+    streamFn: streamPoolLogs,
+    streamArgs: workerLogsStreamArgs,
+    enabled: Boolean(poolName) && selectedWorkerId !== null,
+    refreshTrigger: workerLogsRefreshFlag,
+  });
+
+  const {
+    lines: controllerLogs,
+    isLoading: controllerLogsLoading,
+    hasReceivedFirstChunk: hasReceivedControllerLogChunk,
+  } = useLogStreamer({
+    streamFn: streamPoolLogs,
+    streamArgs: controllerLogsStreamArgs,
+    enabled: Boolean(poolName) && isControllerLogsExpanded,
+    refreshTrigger: controllerLogsRefreshFlag,
+  });
+
+  const handleWorkerLogsClick = (workerId) => {
+    if (workerId === selectedWorkerId) {
+      // Already selected: re-fetch the latest logs.
+      setWorkerLogsRefreshFlag((c) => c + 1);
+    } else {
+      setSelectedWorkerId(workerId);
+    }
+    scrollToSection('worker-logs-section');
+  };
+
+  // Deep links: ?worker=N tails that worker's logs;
+  // ?tab=controllerlogs expands and tails the controller logs.
+  const [deepLinkHandled, setDeepLinkHandled] = useState(false);
+  useEffect(() => {
+    if (!router.isReady || initialLoading || deepLinkHandled) return;
+    setDeepLinkHandled(true);
+    const { worker, tab } = router.query;
+    if (worker !== undefined) {
+      const workerId = parseInt(Array.isArray(worker) ? worker[0] : worker, 10);
+      if (!Number.isNaN(workerId)) {
+        setSelectedWorkerId(workerId);
+        scrollToSection('worker-logs-section');
+      }
+    } else if (tab === 'controllerlogs') {
+      setIsControllerLogsExpanded(true);
+      scrollToSection('controller-logs-section');
+    }
+  }, [router.isReady, router.query, initialLoading, deepLinkHandled]);
 
   // Page navigation handlers
   const goToPreviousPage = () => {
@@ -643,6 +765,7 @@ export default function PoolDetailPage() {
                     >
                       Used By{getSortDirection('used_by')}
                     </TableHead>
+                    <TableHead className="whitespace-nowrap">Logs</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -766,12 +889,27 @@ export default function PoolDetailPage() {
                         <TableCell>
                           <UsedByJobsCell usedBy={worker.used_by} />
                         </TableCell>
+                        <TableCell>
+                          <Tooltip
+                            content="View Worker Logs"
+                            className="text-sm text-muted-foreground"
+                          >
+                            <button
+                              onClick={() =>
+                                handleWorkerLogsClick(worker.replica_id)
+                              }
+                              className="text-sky-blue hover:text-sky-blue-bright font-medium inline-flex items-center h-8"
+                            >
+                              <FileSearchIcon className="w-4 h-4" />
+                            </button>
+                          </Tooltip>
+                        </TableCell>
                       </TableRow>
                     ))
                   ) : (
                     <TableRow>
                       <TableCell
-                        colSpan={7}
+                        colSpan={8}
                         className="text-center py-8 text-gray-500"
                       >
                         {showFailedWorkers
@@ -870,6 +1008,133 @@ export default function PoolDetailPage() {
                 </div>
               </div>
             )}
+          </div>
+
+          {/* Worker Logs */}
+          <div id="worker-logs-section" className="mb-6">
+            <div className="rounded-lg border bg-card text-card-foreground shadow-sm">
+              <div className="flex items-center justify-between px-4 pt-4">
+                <div className="flex items-center gap-4">
+                  <h3 className="text-lg font-semibold">Worker Logs</h3>
+                  <Select
+                    onValueChange={(value) =>
+                      setSelectedWorkerId(parseInt(value, 10))
+                    }
+                    value={
+                      selectedWorkerId !== null
+                        ? String(selectedWorkerId)
+                        : undefined
+                    }
+                  >
+                    <SelectTrigger
+                      aria-label="Worker"
+                      className="focus:ring-0 focus:ring-offset-0 h-8 w-auto min-w-[140px] text-sm"
+                    >
+                      <SelectValue placeholder="Select Worker" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {workerIds.map((workerId) => (
+                        <SelectItem key={workerId} value={String(workerId)}>
+                          Worker {workerId}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <span className="text-xs text-gray-500">
+                    (Logs are not streaming; click refresh to fetch the latest
+                    logs.)
+                  </span>
+                </div>
+                <Tooltip
+                  content="Refresh logs"
+                  className="text-muted-foreground"
+                >
+                  <button
+                    onClick={() => setWorkerLogsRefreshFlag((c) => c + 1)}
+                    disabled={workerLogsLoading || selectedWorkerId === null}
+                    className="text-sky-blue hover:text-sky-blue-bright flex items-center"
+                  >
+                    <RotateCwIcon
+                      className={`w-4 h-4 ${workerLogsLoading ? 'animate-spin' : ''}`}
+                    />
+                  </button>
+                </Tooltip>
+              </div>
+              <div className="p-4">
+                {selectedWorkerId === null ? (
+                  <div className="bg-[#f7f7f7] flex items-center justify-center py-4 text-gray-500">
+                    <span>Select a worker to view its logs.</span>
+                  </div>
+                ) : (
+                  <div className="max-h-96 overflow-y-auto">
+                    <LogFilter
+                      logs={workerLogs}
+                      isLoading={
+                        workerLogsLoading &&
+                        !hasReceivedWorkerLogChunk &&
+                        !workerLogs.length
+                      }
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Controller Logs - Collapsible */}
+          <div id="controller-logs-section" className="mb-8">
+            <div className="rounded-lg border bg-card text-card-foreground shadow-sm">
+              <div
+                className={`flex items-center justify-between px-4 ${isControllerLogsExpanded ? 'pt-4' : 'py-4'}`}
+              >
+                <button
+                  onClick={toggleControllerLogsExpanded}
+                  className="flex items-center text-left focus:outline-none hover:text-gray-700 transition-colors duration-200"
+                >
+                  {isControllerLogsExpanded ? (
+                    <ChevronDown className="w-5 h-5 mr-2" />
+                  ) : (
+                    <ChevronRight className="w-5 h-5 mr-2" />
+                  )}
+                  <h3 className="text-lg font-semibold">Controller Logs</h3>
+                  <span className="ml-2 text-xs text-gray-500">
+                    (Logs are not streaming; click refresh to fetch the latest
+                    logs.)
+                  </span>
+                </button>
+                {isControllerLogsExpanded && (
+                  <Tooltip
+                    content="Refresh controller logs"
+                    className="text-muted-foreground"
+                  >
+                    <button
+                      onClick={() => setControllerLogsRefreshFlag((c) => c + 1)}
+                      disabled={controllerLogsLoading}
+                      className="text-sky-blue hover:text-sky-blue-bright flex items-center"
+                    >
+                      <RotateCwIcon
+                        className={`w-4 h-4 ${controllerLogsLoading ? 'animate-spin' : ''}`}
+                      />
+                    </button>
+                  </Tooltip>
+                )}
+              </div>
+              {isControllerLogsExpanded && (
+                <div className="p-4">
+                  <div className="max-h-96 overflow-y-auto">
+                    <LogFilter
+                      logs={controllerLogs}
+                      controller={true}
+                      isLoading={
+                        controllerLogsLoading &&
+                        !hasReceivedControllerLogChunk &&
+                        !controllerLogs.length
+                      }
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </div>

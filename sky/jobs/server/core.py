@@ -276,23 +276,44 @@ class _DefaultManagedJobRunner:
               status_counts: Mapping of job status -> count across all jobs
                   matching the filters.
         """
-        with metrics_lib.time_it('jobs.queue.generate_code', group='jobs'):
-            code = managed_job_utils.ManagedJobCodeGen.get_job_table(
-                skip_finished, accessible_workspaces, job_ids, workspace_match,
-                name_match, pool_match, page, limit, user_hashes, statuses,
-                fields, sort_by, sort_order)
-        with metrics_lib.time_it('jobs.queue.run_on_head', group='jobs'):
-            returncode, job_table_payload, stderr = backend.run_on_head(
-                handle,
-                code,
-                require_outputs=True,
-                stream_logs=False,
-                separate_stderr=True)
+        if isinstance(handle, backends.LocalResourcesHandle):
+            # Consolidation mode: the controller state DB is on this host, so
+            # query it directly. The codegen path below would spawn a fresh
+            # interpreter that pays ~1s of `import sky` per call.
+            with metrics_lib.time_it('jobs.queue.local_dump', group='jobs'):
+                job_table_payload = managed_job_utils.dump_managed_job_queue(
+                    skip_finished=skip_finished,
+                    accessible_workspaces=accessible_workspaces,
+                    job_ids=job_ids,
+                    workspace_match=workspace_match,
+                    name_match=name_match,
+                    pool_match=pool_match,
+                    page=page,
+                    limit=limit,
+                    user_hashes=user_hashes,
+                    statuses=statuses,
+                    fields=fields,
+                    sort_by=sort_by,
+                    sort_order=sort_order)
+        else:
+            with metrics_lib.time_it('jobs.queue.generate_code', group='jobs'):
+                code = managed_job_utils.ManagedJobCodeGen.get_job_table(
+                    skip_finished, accessible_workspaces, job_ids,
+                    workspace_match, name_match, pool_match, page, limit,
+                    user_hashes, statuses, fields, sort_by, sort_order)
+            with metrics_lib.time_it('jobs.queue.run_on_head', group='jobs'):
+                returncode, job_table_payload, stderr = backend.run_on_head(
+                    handle,
+                    code,
+                    require_outputs=True,
+                    stream_logs=False,
+                    separate_stderr=True)
 
-        if returncode != 0:
-            logger.error(job_table_payload + stderr)
-            raise RuntimeError('Failed to fetch managed jobs with returncode: '
-                               f'{returncode}.\n{job_table_payload + stderr}')
+            if returncode != 0:
+                logger.error(job_table_payload + stderr)
+                raise RuntimeError(
+                    'Failed to fetch managed jobs with returncode: '
+                    f'{returncode}.\n{job_table_payload + stderr}')
 
         with metrics_lib.time_it('jobs.queue.load_job_queue', group='jobs'):
             (jobs, total, result_type, total_no_filter, status_counts

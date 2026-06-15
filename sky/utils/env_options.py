@@ -10,7 +10,12 @@ class Options(enum.Enum):
     # (env var name, default value)
     IS_DEVELOPER = ('SKYPILOT_DEV', False)
     SHOW_DEBUG_INFO = ('SKYPILOT_DEBUG', False)
-    DISABLE_LOGGING = ('SKYPILOT_DISABLE_USAGE_COLLECTION', False)
+    # Default to disabled. Usage collection transmits cluster/task metadata to
+    # an external endpoint and has been observed to carry sensitive values
+    # (e.g. docker/registry passwords, service-account tokens, config secrets)
+    # that the opt-in redaction does not fully cover. Re-enable per-process by
+    # exporting SKYPILOT_DISABLE_USAGE_COLLECTION=0 if ever needed.
+    DISABLE_LOGGING = ('SKYPILOT_DISABLE_USAGE_COLLECTION', True)
     MINIMIZE_LOGGING = ('SKYPILOT_MINIMIZE_LOGGING', True)
     SUPPRESS_SENSITIVE_LOG = ('SKYPILOT_SUPPRESS_SENSITIVE_LOG', False)
     # Internal: this is used to skip the cloud user identity check, which is
