@@ -77,7 +77,10 @@ export const DASHBOARD_CACHE_FUNCTIONS = {
   // Page-specific function requirements
   pages: {
     clusters: ['getClusters', 'getWorkspaces'],
-    jobs: ['getManagedJobs', 'getClusters', 'getWorkspaces', 'getUsers'],
+    // NOTE: 'getManagedJobs' is intentionally NOT preloaded here. It fetched
+    // the full unbounded jobs dataset (hundreds of MB on large deployments).
+    // The jobs table loads its first page on mount via server-side pagination.
+    jobs: ['getClusters', 'getWorkspaces', 'getUsers'],
     infra: [
       // Empty - infra page uses progressive loading via fetchData()
       // All infra functions are background-preloaded from other pages
