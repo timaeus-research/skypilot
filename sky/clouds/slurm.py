@@ -10,7 +10,6 @@ from sky import clouds
 from sky import exceptions
 from sky import sky_logging
 from sky import skypilot_config
-from sky.adaptors import slurm
 from sky.provision.slurm import utils as slurm_utils
 from sky.skylet import constants
 from sky.utils import annotations
@@ -55,9 +54,9 @@ class Slurm(clouds.Cloud):
             (f'Local disk is not supported on {_REPR}'),
         clouds.CloudImplementationFeatures.DOCKER_IMAGE:
             'Docker image is not supported on this Slurm cluster because '
-            'the Pyxis plugin is not installed. Please ask your cluster '
-            'administrator to install Pyxis '
-            '(https://github.com/NVIDIA/pyxis).',
+            'no supported container runtime was found (Pyxis or '
+            'podman-hpc). You can set ContainerRuntime in ~/.sky/slurm/config '
+            'or ask your cluster administrator to install one.',
         clouds.CloudImplementationFeatures.STORAGE_MOUNTING:
             'Storage mounting is not supported on this Slurm cluster '
             'because FUSE is not enabled (/dev/fuse not found). '
@@ -118,8 +117,21 @@ class Slurm(clouds.Cloud):
             clusters = [cluster]
         for c in clusters:
             try:
-                # Docker image support requires the Pyxis SPANK plugin.
-                if slurm_utils.check_pyxis_enabled(c):
+                # Docker image support requires Pyxis or podman-hpc.
+                # Check explicit ContainerRuntime config first, then
+                # auto-detect.
+                ssh_config = slurm_utils.get_slurm_ssh_config()
+                ssh_config_dict = ssh_config.lookup(c)
+                configured_runtime = slurm_utils.get_container_runtime(
+                    ssh_config_dict)
+                has_container_runtime = False
+                if configured_runtime is not None:
+                    has_container_runtime = True
+                elif slurm_utils.check_pyxis_enabled(c):
+                    has_container_runtime = True
+                elif slurm_utils.check_podman_hpc_enabled(c):
+                    has_container_runtime = True
+                if has_container_runtime:
                     unsupported.pop(
                         clouds.CloudImplementationFeatures.DOCKER_IMAGE, None)
                 # Storage mounting requires FUSE (/dev/fuse).
@@ -199,7 +211,7 @@ class Slurm(clouds.Cloud):
         if skipped_clusters:
             logger.warning(
                 f'Slurm clusters {set(skipped_clusters)!r} specified in '
-                '"allowed_clusters" not found in ~/.slurm/config. '
+                '"allowed_clusters" not found in ~/.sky/slurm/config. '
                 'Ignoring these clusters.')
 
     @classmethod
@@ -208,11 +220,11 @@ class Slurm(clouds.Cloud):
 
         Returns clusters based on the following logic:
         1. If 'allowed_clusters' is set to 'all' in ~/.sky/config.yaml,
-           return all clusters from ~/.slurm/config
+           return all clusters from ~/.sky/slurm/config
         2. If specific clusters are listed in 'allowed_clusters',
-           return only those that exist in ~/.slurm/config
+           return only those that exist in ~/.sky/slurm/config
         3. If no configuration is specified, return all clusters
-           from ~/.slurm/config (default behavior)
+           from ~/.sky/slurm/config (default behavior)
         """
         all_clusters = slurm_utils.get_all_slurm_cluster_names()
         if len(all_clusters) == 0:
@@ -503,8 +515,11 @@ class Slurm(clouds.Cloud):
         custom_resources = resources_utils.make_ray_custom_resources_str(
             acc_dict)
 
-        # resources.memory and cpus are none if they are not explicitly set.
-        # we fetch the default values for the instance type in that case.
+        # CPU/memory may be None in the instance type when the user didn't
+        # specify them (e.g. GPU-only instance type 'GPU:1'). In that case
+        # we pass None so the sbatch script omits --cpus-per-task/--mem,
+        # letting the Slurm scheduler auto-allocate (e.g. per-GPU superchip
+        # allocation on GH200 superchip clusters).
         s = slurm_utils.SlurmInstanceType.from_instance_type(
             resources.instance_type)
         cpus = s.cpus
@@ -560,6 +575,12 @@ class Slurm(clouds.Cloud):
                 # are a lot of pending jobs to be processed.
                 provision_timeout = 2 * 60  # 2 minutes
 
+        poll_interval = skypilot_config.get_effective_region_config(
+            cloud='slurm',
+            region=cluster,
+            keys=('poll_interval',),
+            default_value=10)
+
         # Read sbatch_options with three-level merge:
         # global < cluster < partition.
         sbatch_options: Dict[str, Any] = {}
@@ -585,30 +606,40 @@ class Slurm(clouds.Cloud):
         deploy_vars = {
             'instance_type': resources.instance_type,
             'custom_resources': custom_resources,
-            'cpus': str(cpus),
-            'memory': str(mem),
+            'cpus': str(cpus) if cpus is not None else None,
+            'memory': str(mem)
+                      if mem is not None else None,  # None omits from template
             'accelerator_count': str(acc_count),
             'accelerator_type': acc_type,
             'slurm_cluster': cluster,
             'slurm_partition': partition,
             'provision_timeout': provision_timeout,
+            'poll_interval': poll_interval,
             # TODO(jwj): Pass SSH config in a smarter way
             'ssh_hostname': ssh_config_dict['hostname'],
             'ssh_port': str(ssh_config_dict.get('port', 22)),
-            'ssh_user': ssh_config_dict['user'],
+            'ssh_user': ssh_config_dict.get('user'),
             'slurm_proxy_command': ssh_config_dict.get('proxycommand', None),
-            'slurm_proxy_jump': ssh_config_dict.get('proxyjump', None),
+            'slurm_proxy_jump': ssh_config_dict.get('proxyjump'),
             'slurm_identities_only':
                 slurm_utils.get_identities_only(ssh_config_dict),
             # TODO(jwj): Solve naming collision with 'ssh_private_key'.
             # Please refer to slurm-ray.yml.j2 'ssh' and 'auth' sections.
             'slurm_private_key': slurm_utils.get_identity_file(ssh_config_dict),
+            'slurm_certificate_file':
+                slurm_utils.get_certificate_file(ssh_config_dict),
             'slurm_sshd_host_key_filename':
                 (slurm_utils.SLURM_SSHD_HOST_KEY_FILENAME),
             'slurm_cluster_name_env_var':
                 (constants.SKY_CLUSTER_NAME_ENV_VAR_KEY),
             'image_id': image_id,
             'sbatch_options': sbatch_options,
+            'docker_login_config': resources.docker_login_config,
+            # Only resolve the container runtime when an image is
+            # requested, to avoid unnecessary SSH probes during
+            # auto-detection.
+            'container_runtime': (slurm_utils.resolve_container_runtime(
+                ssh_config_dict, cluster) if image_id is not None else None),
         }
 
         return deploy_vars
@@ -673,18 +704,33 @@ class Slurm(clouds.Cloud):
             slurm_instance_type = (slurm_utils.SlurmInstanceType.
                                    from_instance_type(default_instance_type))
 
-            gpu_task_cpus = slurm_instance_type.cpus
-            if resources.cpus is None:
-                gpu_task_cpus = self._DEFAULT_NUM_VCPUS_WITH_GPU * acc_count
-            if resources.memory is not None:
-                gpu_task_memory = float(resources.memory.strip('+'))
-            elif slurm_instance_type.memory == 0:
-                # The default instance type already determined that memory
-                # scheduling is disabled, so keep memory as 0.
-                gpu_task_memory = 0
+            # When the user specified neither CPU nor memory, use a GPU-only
+            # instance type (e.g. 'H100:1') so the Slurm scheduler can
+            # auto-allocate CPU/memory per GPU (e.g. per-GPU superchip
+            # allocation on GH200 superchip nodes). Use _cpus/_memory to
+            # check user intent: the .cpus/.memory properties infer values
+            # from the instance type once set.
+            user_cpus = resources._cpus  # pylint: disable=protected-access
+            user_memory = resources._memory  # pylint: disable=protected-access
+            if user_cpus is None and user_memory is None:
+                gpu_task_cpus = None
+                gpu_task_memory = None
             else:
-                gpu_task_memory = (gpu_task_cpus *
-                                   self._DEFAULT_MEMORY_CPU_RATIO_WITH_GPU)
+                if user_cpus is not None:
+                    gpu_task_cpus = slurm_instance_type.cpus
+                else:
+                    gpu_task_cpus = (self._DEFAULT_NUM_VCPUS_WITH_GPU *
+                                     acc_count)
+                if user_memory is not None:
+                    gpu_task_memory = float(user_memory.strip('+'))
+                elif slurm_instance_type.memory == 0:
+                    # The default instance type already determined that
+                    # memory scheduling is disabled, so keep memory as 0.
+                    gpu_task_memory = 0
+                else:
+                    assert gpu_task_cpus is not None
+                    gpu_task_memory = (gpu_task_cpus *
+                                       self._DEFAULT_MEMORY_CPU_RATIO_WITH_GPU)
 
             chosen_instance_type = (
                 slurm_utils.SlurmInstanceType.from_resources(
@@ -776,7 +822,7 @@ class Slurm(clouds.Cloud):
         existing_allowed_clusters = cls.existing_allowed_clusters()
 
         if not existing_allowed_clusters:
-            return (False, 'No Slurm clusters found in ~/.slurm/config. '
+            return (False, 'No Slurm clusters found in ~/.sky/slurm/config. '
                     'Please configure at least one Slurm cluster.')
 
         # Check credentials for each cluster and return ctx2text mapping
@@ -786,16 +832,16 @@ class Slurm(clouds.Cloud):
             # Retrieve the config options for a given SlurmctldHost name alias.
             ssh_config_dict = ssh_config.lookup(cluster)
             try:
-                client = slurm.SlurmClient(
-                    ssh_config_dict['hostname'],
-                    int(ssh_config_dict.get('port', 22)),
-                    ssh_config_dict['user'],
-                    slurm_utils.get_identity_file(ssh_config_dict),
-                    ssh_proxy_command=ssh_config_dict.get('proxycommand', None),
-                    ssh_proxy_jump=ssh_config_dict.get('proxyjump', None),
-                    identities_only=slurm_utils.get_identities_only(
-                        ssh_config_dict),
-                )
+                ssh_user = ssh_config_dict.get('user')
+                if not ssh_user:
+                    ctx2text[cluster] = (
+                        f'{colorama.Fore.LIGHTYELLOW_EX}not configured'
+                        f'{colorama.Style.RESET_ALL} — '
+                        'SSH user not found. Please run: '
+                        'sky setup-slurm-ssh')
+                    continue
+                client = slurm_utils.make_slurm_client_from_config(
+                    ssh_config_dict, cluster)
                 info = client.info()
                 logger.debug(f'Slurm cluster {cluster} sinfo: {info}')
                 # Check if the working directory is on a shared filesystem.
@@ -854,7 +900,7 @@ class Slurm(clouds.Cloud):
                 ctx2text[cluster] = (
                     f'disabled. '
                     f'{cls._SSH_CONFIG_KEY_MAPPING.get(key, key.capitalize())} '
-                    'is missing, please check your ~/.slurm/config '
+                    'is missing, please check your ~/.sky/slurm/config '
                     'and try again.')
             except Exception as e:  # pylint: disable=broad-except
                 error_msg = (f'Credential check failed: '

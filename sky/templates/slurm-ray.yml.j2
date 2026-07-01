@@ -1,4 +1,4 @@
-{% set user = ssh_user if image_id is none else 'root' %}
+{% set user = ssh_user if (image_id is none or container_runtime == 'podman-hpc') else 'root' %}
 {% set has_image = image_id is not none %}
 cluster_name: {{cluster_name_on_cloud}}
 
@@ -14,6 +14,19 @@ provider:
   cluster: "{{slurm_cluster}}"
   partition: "{{slurm_partition}}"
   provision_timeout: {{provision_timeout}}
+  poll_interval: {{poll_interval}}
+{% if container_runtime is not none %}
+  container_runtime: {{container_runtime}}
+{% endif %}
+{% if docker_login_config is not none %}
+  docker_login_config:
+    username: |-
+      {{docker_login_config.username}}
+    password: |-
+      {{docker_login_config.password | indent(6) }}
+    server: |-
+      {{docker_login_config.server}}
+{% endif %}
 
   ssh:
     hostname: {{ssh_hostname}}
@@ -21,6 +34,9 @@ provider:
     user: {{ssh_user}}
 {% if slurm_private_key is not none %}
     private_key: {{slurm_private_key}}
+{% endif %}
+{% if slurm_certificate_file is not none %}
+    certificate_file: {{slurm_certificate_file}}
 {% endif %}
 {% if slurm_proxy_command is not none %}
     proxycommand: {{slurm_proxy_command | tojson }}
@@ -41,8 +57,12 @@ available_node_types:
       # From clouds/slurm.py::Slurm.make_deploy_resources_variables.
       instance_type: {{instance_type}}
       disk_size: {{disk_size}}
+{% if cpus is not none %}
       cpus: {{cpus}}
+{% endif %}
+{% if memory is not none %}
       memory: {{memory}}
+{% endif %}
       accelerator_type: {{accelerator_type}}
       accelerator_count: {{accelerator_count}}
 {% if image_id is not none %}
@@ -107,10 +127,20 @@ setup_commands:
         fi
     fi
     SKYPILOT_SSH_RC
+    # Source .sky_ssh_rc from .profile (for Dropbear login shells in
+    # containers) and .bashrc (for interactive shells on the login node).
+    grep -q "source ~/.sky_ssh_rc" ~{{user}}/.profile 2>/dev/null || (echo "" >> ~{{user}}/.profile && echo "source ~/.sky_ssh_rc" >> ~{{user}}/.profile)
     grep -q "source ~/.sky_ssh_rc" ~{{user}}/.bashrc 2>/dev/null || (echo "" >> ~{{user}}/.bashrc && echo "source ~/.sky_ssh_rc" >> ~{{user}}/.bashrc)
     fi
     {{ setup_sky_dirs_commands }}
     {{ conda_installation_commands }}
+    # Force uv to use its own managed Python (downloaded under
+    # $UV_PYTHON_INSTALL_DIR = runtime dir) rather than the container's
+    # system Python. Otherwise the venv shebangs symlink to a path like
+    # /usr/local/bin/python3.10 that exists in the container image but
+    # not on the compute-node host, breaking the Pyxis-pattern codegen
+    # which runs Python on the host outside the container.
+    export UV_PYTHON_PREFERENCE=only-managed
     {{ uv_installation_commands }}
     {{ skypilot_wheel_installation_commands }}
     {{ copy_skypilot_templates_commands }}
@@ -170,6 +200,28 @@ setup_commands:
           curl -sfL https://dropbear.nl/mirror/releases/dropbear-$DROPBEAR_VERSION.tar.bz2 -o /tmp/dropbear.tar.bz2
         tar xjf /tmp/dropbear.tar.bz2 && rm -f /tmp/dropbear.tar.bz2
         cd dropbear-$DROPBEAR_VERSION
+{% if container_runtime == 'podman-hpc' %}
+        # podman-hpc only: preserve the user's supplementary groups in
+        # interactive SSH sessions. podman-hpc runs the container as fakeroot
+        # (uid 0); `--group-add keep-groups` keeps the host supplementary GIDs
+        # (e.g. a Lustre /projects group, which is unmapped in the user
+        # namespace) on container processes, including the Dropbear daemon. But
+        # Dropbear runs initgroups() per login session, resetting a root login
+        # to root's (empty) group set and dropping them -- and an unmapped GID
+        # cannot be restored from inside the namespace. So skip the user/group
+        # switch for root logins: setgid(0)/setuid(0) are no-ops, and this
+        # mirrors Dropbear's own behavior when it need not change user, so the
+        # session inherits the kept groups. (Run-script `podman-hpc exec`
+        # already keeps them; only Dropbear login shells need this.) Gated to
+        # podman-hpc so Pyxis/enroot clusters are unaffected. Fail loudly if a
+        # version bump relocates the line, so the fix can't silently regress.
+        sed -i 's/if (getuid() == 0) {/if (getuid() == 0 \&\& ses.authstate.pw_uid != 0) {/' src/svr-auth.c
+        if ! grep -q 'getuid() == 0 && ses.authstate.pw_uid != 0' src/svr-auth.c; then
+          echo "ERROR: Dropbear keep-groups patch did not apply (svr-auth.c layout changed in $DROPBEAR_VERSION?)" >&2
+          exit 1
+        fi
+{% endif %}
+        echo '#define DROPBEAR_SVR_PASSWORD_AUTH 0' > localoptions.h
         ./configure --disable-zlib --disable-syslog --disable-wtmp --disable-lastlog >/dev/null
         BUILD_START=$SECONDS
         make CC="ccache gcc" -j$(nproc) PROGRAMS="dropbear" >/dev/null

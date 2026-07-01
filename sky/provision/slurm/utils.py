@@ -1,4 +1,6 @@
 """Slurm utilities for SkyPilot."""
+from datetime import datetime
+from datetime import timezone
 import json
 import math
 import os
@@ -22,7 +24,7 @@ from sky.utils.db import kv_cache
 
 logger = sky_logging.init_logger(__name__)
 
-DEFAULT_SLURM_PATH = '~/.slurm/config'
+DEFAULT_SLURM_PATH = '~/.sky/slurm/config'
 
 _VAR_PATTERN = re.compile(r'\$(\w+|\{[^}]*\})')
 
@@ -42,6 +44,8 @@ _SLURM_PROCTRACK_TYPE_CACHE_TTL = 24 * 60 * 60
 _SLURM_PYXIS_CHECK_CACHE_TTL = 24 * 60 * 60
 # FUSE availability is unlikely to change frequently.
 _SLURM_FUSE_CHECK_CACHE_TTL = 24 * 60 * 60
+# Podman-HPC availability is unlikely to change frequently.
+_SLURM_PODMAN_HPC_CHECK_CACHE_TTL = 24 * 60 * 60
 
 
 def expand_path_vars(path: str, env: Dict[str, str]) -> str:
@@ -79,15 +83,176 @@ def pyxis_container_name(cluster_name_on_cloud: str) -> str:
     return cluster_name_on_cloud
 
 
+def podman_hpc_container_name(cluster_name_on_cloud: str) -> str:
+    """Get the podman-hpc container name for --name / exec."""
+    return f'sky-{cluster_name_on_cloud}'
+
+
 # SSH host key filename for sshd.
 SLURM_SSHD_HOST_KEY_FILENAME = 'skypilot_host_key'
+# Fixed port for persistent Dropbear inside podman-hpc containers.
+# Started from the batch step's cgroup so it survives srun cleanup.
+PODMAN_HPC_DROPBEAR_PORT = 2222
+
+SLURM_USERS_DIR = '~/.sky/slurm/users'
 
 
-def get_slurm_ssh_config() -> SSHConfig:
-    """Get the Slurm SSH config."""
-    slurm_config_path = os.path.expanduser(DEFAULT_SLURM_PATH)
-    slurm_config = SSHConfig.from_path(slurm_config_path)
+def persist_slurm_ssh_credentials(
+    user_hash: str,
+    private_key_content: str,
+    hosts: Optional[List[Dict[str, Any]]] = None,
+    cert_expires_at: Optional[float] = None,
+    # Legacy single-host fields (backward compat).
+    ssh_user: Optional[str] = None,
+    certificate_content: Optional[str] = None,
+    proxy_jump: Optional[str] = None,
+) -> str:
+    """Persist SSH credentials for a Slurm user on the API server.
+
+    Writes the private key (and per-host certificates) to a per-user
+    directory, then generates a self-contained SSH config so that
+    get_slurm_ssh_config() returns the full config for this user.
+
+    Returns the path to the per-user directory.
+    """
+    if not user_hash:
+        raise ValueError('user_hash is required')
+
+    user_dir = os.path.expanduser(os.path.join(SLURM_USERS_DIR, user_hash))
+    os.makedirs(user_dir, mode=0o700, exist_ok=True)
+
+    # Write private key
+    key_path = os.path.join(user_dir, 'skypilot_slurm')
+    with open(key_path, 'w', encoding='utf-8') as f:
+        f.write(private_key_content)
+    os.chmod(key_path, 0o600)
+
+    # Write certificate expiry timestamp
+    expires_path = os.path.join(user_dir, 'cert_expires_at')
+    if cert_expires_at is not None:
+        with open(expires_path, 'w', encoding='utf-8') as f:
+            f.write(str(cert_expires_at))
+    elif os.path.exists(expires_path):
+        os.remove(expires_path)
+
+    # Normalize to per-host list. If the new `hosts` field is provided,
+    # use it; otherwise fall back to the legacy single-host fields.
+    if not hosts and ssh_user is not None:
+        hosts = [{
+            'hostname': '*',
+            'ssh_user': ssh_user,
+            'certificate_content': certificate_content,
+            'proxy_jump': proxy_jump,
+        }]
+
+    # Generate self-contained SSH config with per-host blocks.
+    config_lines: List[str] = []
+    for host_cfg in (hosts or []):
+        hostname = host_cfg['hostname']
+        host_user = host_cfg['ssh_user']
+        host_cert_content = host_cfg.get('certificate_content')
+        host_proxy = host_cfg.get('proxy_jump')
+        host_runtime = host_cfg.get('container_runtime')
+        resolved_hostname = host_cfg.get('resolved_hostname')
+
+        # Write per-host certificate if provided.
+        cert_path = None
+        if host_cert_content:
+            cert_filename = f'{hostname}-cert.pub'
+            cert_path = os.path.join(user_dir, cert_filename)
+            with open(cert_path, 'w', encoding='utf-8') as f:
+                f.write(host_cert_content)
+            os.chmod(cert_path, 0o644)
+
+        config_lines.append(f'Host {hostname}')
+        if resolved_hostname:
+            config_lines.append(f'    HostName {resolved_hostname}')
+        config_lines.append(f'    User {host_user}')
+        config_lines.append(f'    IdentityFile {key_path}')
+        config_lines.append('    IdentitiesOnly yes')
+        if cert_path:
+            config_lines.append(f'    CertificateFile {cert_path}')
+        if host_proxy:
+            config_lines.append(f'    ProxyJump {host_proxy}')
+        if host_runtime:
+            config_lines.append(f'    ContainerRuntime {host_runtime}')
+        config_lines.append('')  # blank line between blocks
+
+    config_path = os.path.join(user_dir, 'config')
+    with open(config_path, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(config_lines))
+
+    logger.info('Persisted Slurm SSH credentials for user=%s in %s',
+                user_hash[:8], user_dir)
+    return user_dir
+
+
+def get_slurm_ssh_config(user_hash: Optional[str] = None,) -> SSHConfig:
+    """Get the Slurm SSH config for this user.
+
+    If a per-user config exists at ~/.sky/slurm/users/{user_hash}/config,
+    it is used exclusively (it is self-contained with all host definitions
+    and credentials).
+
+    Otherwise, falls back to the shared base config at ~/.sky/slurm/config.
+    """
+    if user_hash is None:
+        user_hash = os.environ.get(constants.USER_ID_ENV_VAR, '')
+
+    # Try per-user config first (self-contained, written by setup_slurm_ssh).
+    if user_hash:
+        user_config_path = os.path.expanduser(
+            os.path.join(SLURM_USERS_DIR, user_hash, 'config'))
+        if os.path.isfile(user_config_path):
+            slurm_config = SSHConfig()
+            with open(user_config_path, 'r', encoding='utf-8') as f:
+                slurm_config.parse(f)
+            return slurm_config
+
+    # Fall back to shared base config.
+    base_path = os.path.expanduser(DEFAULT_SLURM_PATH)
+    slurm_config = SSHConfig()
+    with open(base_path, 'r', encoding='utf-8') as f:
+        slurm_config.parse(f)
     return slurm_config
+
+
+def check_cert_expiry(user_hash: str) -> Optional[float]:
+    """Check if a persisted certificate has an expiry timestamp.
+
+    Returns the expiry as a Unix epoch float, or None if no expiry is stored.
+    Raises exceptions.SlurmSshSetupRequired if the certificate has expired.
+    """
+    if not user_hash:
+        return None
+    expires_path = os.path.expanduser(
+        os.path.join(SLURM_USERS_DIR, user_hash, 'cert_expires_at'))
+    if not os.path.isfile(expires_path):
+        return None
+    try:
+        with open(expires_path, 'r', encoding='utf-8') as f:
+            expires_at = float(f.read().strip())
+    except (ValueError, OSError):
+        return None
+    if expires_at < time.time():
+        expiry_str = datetime.fromtimestamp(expires_at,
+                                            tz=timezone.utc).isoformat()
+        raise exceptions.SlurmSshSetupRequired(
+            f'Slurm SSH certificate expired (was valid until {expiry_str}).\n'
+            f'Please re-run: sky setup-slurm-ssh')
+    return expires_at
+
+
+def has_persisted_credentials(user_hash: str) -> bool:
+    """Check whether persisted SSH credentials exist for this user."""
+    if not user_hash:
+        return False
+    key_path = os.path.expanduser(
+        os.path.join(SLURM_USERS_DIR, user_hash, 'skypilot_slurm'))
+    return os.path.isfile(key_path)
+
+
+_SKYPILOT_KEY_PREFIX = 'skypilot_'
 
 
 def get_identity_file(ssh_config_dict: Dict[str, Any]) -> Optional[str]:
@@ -95,6 +260,124 @@ def get_identity_file(ssh_config_dict: Dict[str, Any]) -> Optional[str]:
     identity_files = ssh_config_dict.get('identityfile')
     if identity_files:
         return identity_files[0]
+    return None
+
+
+def validate_identity_file_for_remote(identity_file: str) -> None:
+    """Validate that the SSH key name starts with 'skypilot_'.
+
+    When transmitting credentials to a remote API server, we require
+    a purpose-built key to limit blast radius if the key is compromised.
+    The key filename must start with 'skypilot_' (e.g. skypilot_slurm).
+    """
+    basename = os.path.basename(identity_file)
+    if not basename.startswith(_SKYPILOT_KEY_PREFIX):
+        raise ValueError(
+            f'SSH key for Slurm must start with {_SKYPILOT_KEY_PREFIX!r} '
+            f'when used with a remote API server (got {basename!r}). '
+            f'Generate a dedicated key with: '
+            f'ssh-keygen -t ed25519 -f ~/.ssh/{_SKYPILOT_KEY_PREFIX}slurm')
+
+
+def read_credential_contents(
+    identity_file: Optional[str],
+    certificate_file: Optional[str],
+) -> Dict[str, Optional[str]]:
+    """Read SSH key and certificate file contents for remote transmission.
+
+    Validates the key name matches the skypilot_* convention, then reads
+    file contents. Returns a dict with 'private_key_content' and
+    'certificate_content' (either may be None).
+    """
+    result: Dict[str, Optional[str]] = {
+        'private_key_content': None,
+        'certificate_content': None,
+    }
+    if identity_file is None:
+        return result
+
+    expanded = os.path.expanduser(identity_file)
+    validate_identity_file_for_remote(expanded)
+
+    with open(expanded, 'r', encoding='utf-8') as f:
+        result['private_key_content'] = f.read()
+
+    if certificate_file is not None:
+        cert_expanded = os.path.expanduser(certificate_file)
+        with open(cert_expanded, 'r', encoding='utf-8') as f:
+            result['certificate_content'] = f.read()
+
+    return result
+
+
+def resolve_proxy_jump(proxy_jump: Optional[str]) -> Optional[str]:
+    """Resolve a ProxyJump value through the local SSH config.
+
+    The ProxyJump may reference an SSH alias (e.g. jump.cluster.example)
+    that only exists in the client's SSH config. The remote API server
+    won't have this alias, so we resolve it to the actual hostname here.
+
+    Handles the format: [user@]host[:port]
+    """
+    if not proxy_jump:
+        return None
+    # Parse user@host or just host
+    user_prefix = ''
+    host = proxy_jump
+    if '@' in host:
+        user_prefix, host = host.rsplit('@', 1)
+        user_prefix += '@'
+    # Parse host:port
+    port_suffix = ''
+    if ':' in host:
+        host, port = host.rsplit(':', 1)
+        port_suffix = f':{port}'
+    # Resolve through system SSH config
+    try:
+        import subprocess  # pylint: disable=import-outside-toplevel
+        result = subprocess.run(  # pylint: disable=subprocess-run-check
+            ['ssh', '-G', host],
+            capture_output=True,
+            text=True,
+            timeout=5)
+        if result.returncode == 0:
+            for line in result.stdout.splitlines():
+                if line.startswith('hostname '):
+                    resolved = line.split(' ', 1)[1]
+                    if resolved != host:
+                        logger.debug('Resolved ProxyJump host %s -> %s', host,
+                                     resolved)
+                        host = resolved
+                    break
+    except Exception:  # pylint: disable=broad-except
+        logger.debug('Failed to resolve ProxyJump host %s', host)
+    return f'{user_prefix}{host}{port_suffix}'
+
+
+def resolve_ssh_hostname(host: str) -> Optional[str]:
+    """Resolve an SSH host alias to its actual hostname.
+
+    Uses `ssh -G` to look up the HostName through the system SSH config.
+    Returns the resolved hostname, or None if it matches the input
+    (no resolution needed).
+    """
+    try:
+        import subprocess  # pylint: disable=import-outside-toplevel
+        result = subprocess.run(  # pylint: disable=subprocess-run-check
+            ['ssh', '-G', host],
+            capture_output=True,
+            text=True,
+            timeout=5)
+        if result.returncode == 0:
+            for line in result.stdout.splitlines():
+                if line.startswith('hostname '):
+                    resolved = line.split(' ', 1)[1]
+                    if resolved != host:
+                        logger.debug('Resolved SSH host %s -> %s', host,
+                                     resolved)
+                        return resolved
+    except Exception:  # pylint: disable=broad-except
+        logger.debug('Failed to resolve SSH host %s', host)
     return None
 
 
@@ -107,6 +390,75 @@ def get_identities_only(ssh_config_dict: Dict[str, Any]) -> bool:
     return identities_only.lower() == 'yes'
 
 
+def get_certificate_file(ssh_config_dict: Dict[str, Any]) -> Optional[str]:
+    """Get the CertificateFile from SSH config, or None if not specified."""
+    return ssh_config_dict.get('certificatefile', None)
+
+
+def make_slurm_client_from_config(
+    ssh_config_dict: Dict[str, Any],
+    cluster_name: Optional[str] = None,  # pylint: disable=unused-argument
+    **kwargs: Any,
+) -> slurm.SlurmClient:
+    """Create a SlurmClient from an SSH config dict.
+
+    The SSH config dict should already contain User, IdentityFile, etc.
+    from the merged base + per-user overlay (see get_slurm_ssh_config).
+    Extra kwargs are forwarded to SlurmClient (e.g. enable_interactive_auth).
+
+    Raises SlurmSshSetupRequired if no user can be resolved.
+    """
+    ssh_user = ssh_config_dict.get('user')
+    if not ssh_user:
+        raise exceptions.SlurmSshSetupRequired(
+            'Slurm SSH credentials have not been configured on this '
+            'API server.\nPlease run: sky setup-slurm-ssh')
+
+    # Check certificate expiry if persisted credentials exist.
+    user_hash = os.environ.get(constants.USER_ID_ENV_VAR, '')
+    check_cert_expiry(user_hash)
+
+    return slurm.SlurmClient(
+        ssh_config_dict['hostname'],
+        int(ssh_config_dict.get('port', 22)),
+        ssh_user,
+        get_identity_file(ssh_config_dict),
+        ssh_proxy_command=ssh_config_dict.get('proxycommand', None),
+        ssh_proxy_jump=ssh_config_dict.get('proxyjump'),
+        identities_only=get_identities_only(ssh_config_dict),
+        ssh_certificate_file=get_certificate_file(ssh_config_dict),
+        **kwargs,
+    )
+
+
+def get_container_runtime(ssh_config_dict: Dict[str, Any]) -> Optional[str]:
+    """Get ContainerRuntime from SSH config, or None if not specified.
+
+    Valid values: 'pyxis', 'podman-hpc'.
+    """
+    return ssh_config_dict.get('containerruntime', None)
+
+
+def resolve_container_runtime(ssh_config_dict: Dict[str, Any],
+                              cluster: str) -> Optional[str]:
+    """Resolve the container runtime for a cluster.
+
+    Uses explicit ContainerRuntime config if set, otherwise auto-detects
+    by checking for Pyxis then podman-hpc.
+
+    Returns:
+        'pyxis', 'podman-hpc', or None if no container runtime is available.
+    """
+    configured = get_container_runtime(ssh_config_dict)
+    if configured is not None:
+        return configured
+    if check_pyxis_enabled(cluster):
+        return 'pyxis'
+    if check_podman_hpc_enabled(cluster):
+        return 'podman-hpc'
+    return None
+
+
 @annotations.lru_cache(scope='request')
 def get_slurm_nodes_info(cluster: str) -> List[slurm.NodeInfo]:
     cache_key = f'slurm:nodes_info:{cluster}'
@@ -117,15 +469,7 @@ def get_slurm_nodes_info(cluster: str) -> List[slurm.NodeInfo]:
 
     ssh_config = get_slurm_ssh_config()
     ssh_config_dict = ssh_config.lookup(cluster)
-    client = slurm.SlurmClient(
-        ssh_config_dict['hostname'],
-        int(ssh_config_dict.get('port', 22)),
-        ssh_config_dict['user'],
-        get_identity_file(ssh_config_dict),
-        ssh_proxy_command=ssh_config_dict.get('proxycommand', None),
-        ssh_proxy_jump=ssh_config_dict.get('proxyjump', None),
-        identities_only=get_identities_only(ssh_config_dict),
-    )
+    client = make_slurm_client_from_config(ssh_config_dict, cluster)
     nodes_info = client.info_nodes()
 
     try:
@@ -154,15 +498,7 @@ def get_proctrack_type(cluster: str) -> Optional[str]:
 
     ssh_config = get_slurm_ssh_config()
     ssh_config_dict = ssh_config.lookup(cluster)
-    client = slurm.SlurmClient(
-        ssh_config_dict['hostname'],
-        int(ssh_config_dict.get('port', 22)),
-        ssh_config_dict['user'],
-        get_identity_file(ssh_config_dict),
-        ssh_proxy_command=ssh_config_dict.get('proxycommand', None),
-        ssh_proxy_jump=ssh_config_dict.get('proxyjump', None),
-        identities_only=get_identities_only(ssh_config_dict),
-    )
+    client = make_slurm_client_from_config(ssh_config_dict, cluster)
     proctrack_type = client.get_proctrack_type()
 
     if proctrack_type is not None:
@@ -201,14 +537,12 @@ def _check_cluster_feature(
 
     ssh_config = get_slurm_ssh_config()
     ssh_config_dict = ssh_config.lookup(cluster)
-    client = slurm.SlurmClient(
-        ssh_config_dict['hostname'],
-        int(ssh_config_dict.get('port', 22)),
-        ssh_config_dict['user'],
-        get_identity_file(ssh_config_dict),
-        ssh_proxy_command=ssh_config_dict.get('proxycommand', None),
-        ssh_proxy_jump=ssh_config_dict.get('proxyjump', None),
-        identities_only=get_identities_only(ssh_config_dict),
+    # Feature checks are background probes that should fail fast,
+    # not wait for interactive authentication.
+    client = make_slurm_client_from_config(
+        ssh_config_dict,
+        cluster,
+        enable_interactive_auth=False,
     )
     enabled = check_fn(client)
 
@@ -247,6 +581,18 @@ def check_fuse_enabled(cluster: str) -> bool:
                                   _SLURM_FUSE_CHECK_CACHE_TTL)
 
 
+def check_podman_hpc_enabled(cluster: str) -> bool:
+    """Check if podman-hpc is available on a Slurm cluster.
+
+    Podman-HPC is a container runtime for HPC systems that can be used
+    as an alternative to Pyxis/Enroot. This function caches the result
+    per cluster since availability is unlikely to change frequently.
+    """
+    return _check_cluster_feature(cluster, 'podman_hpc',
+                                  lambda c: c.check_podman_hpc_enabled(),
+                                  _SLURM_PODMAN_HPC_CHECK_CACHE_TTL)
+
+
 _SLURM_SELECT_TYPE_PARAMS_CACHE_TTL = 3600  # 1 hour
 
 
@@ -260,15 +606,7 @@ def get_select_type_parameters(cluster: str) -> Optional[str]:
 
     ssh_config = get_slurm_ssh_config()
     ssh_config_dict = ssh_config.lookup(cluster)
-    client = slurm.SlurmClient(
-        ssh_config_dict['hostname'],
-        int(ssh_config_dict.get('port', 22)),
-        ssh_config_dict['user'],
-        get_identity_file(ssh_config_dict),
-        ssh_proxy_command=ssh_config_dict.get('proxycommand', None),
-        ssh_proxy_jump=ssh_config_dict.get('proxyjump', None),
-        identities_only=get_identities_only(ssh_config_dict),
-    )
+    client = make_slurm_client_from_config(ssh_config_dict, cluster)
     value = client.get_select_type_parameters()
 
     if value is not None:
@@ -306,9 +644,9 @@ class SlurmInstanceType:
     Slurm worker node.
 
     This name captures the following resource requests:
-        - CPU
-        - Memory
-        - Accelerators
+        - CPU (optional)
+        - Memory (optional)
+        - Accelerators (optional)
 
     The name format is "{n}CPU--{k}GB" where n is the number of vCPUs and
     k is the amount of memory in GB. Accelerators can be specified by
@@ -316,15 +654,20 @@ class SlurmInstanceType:
     is the number of accelerators.
     CPU and memory can be specified as floats. Accelerator count must be int.
 
+    When CPU and memory are None (GPU-only), the name is just "{type}:{count}"
+    (e.g. "H100:1"). This lets the Slurm scheduler auto-allocate CPU/memory
+    per GPU (e.g. per-GPU superchip allocation on GH200 clusters).
+
     Examples:
         - 4CPU--16GB
         - 0.5CPU--1.5GB
         - 4CPU--16GB--V100:1
+        - H100:4          (GPU-only, no explicit CPU/memory)
     """
 
     def __init__(self,
-                 cpus: float,
-                 memory: float,
+                 cpus: Optional[float],
+                 memory: Optional[float],
                  accelerator_count: Optional[int] = None,
                  accelerator_type: Optional[str] = None):
         self.cpus = cpus
@@ -335,41 +678,51 @@ class SlurmInstanceType:
     @property
     def name(self) -> str:
         """Returns the name of the instance."""
-        assert self.cpus is not None
-        assert self.memory is not None
-        name = (f'{common_utils.format_float(self.cpus)}CPU--'
-                f'{common_utils.format_float(self.memory)}GB')
-        if self.accelerator_count is not None:
-            # Replace spaces with underscores in accelerator type to make it a
-            # valid logical instance type name.
-            assert self.accelerator_type is not None, self.accelerator_count
-            acc_name = self.accelerator_type.replace(' ', '_')
-            name += f'--{acc_name}:{self.accelerator_count}'
-        return name
+        if self.cpus is not None and self.memory is not None:
+            name = (f'{common_utils.format_float(self.cpus)}CPU--'
+                    f'{common_utils.format_float(self.memory)}GB')
+            if self.accelerator_count is not None:
+                assert self.accelerator_type is not None
+                acc_name = self.accelerator_type.replace(' ', '_')
+                name += f'--{acc_name}:{self.accelerator_count}'
+            return name
+        # GPU-only: no CPU/memory prefix.
+        assert self.accelerator_count is not None, (
+            'Instance type must have either CPU/memory or accelerators')
+        assert self.accelerator_type is not None, self.accelerator_count
+        acc_name = self.accelerator_type.replace(' ', '_')
+        return f'{acc_name}:{self.accelerator_count}'
 
-    @staticmethod
-    def is_valid_instance_type(name: str) -> bool:
+    # Matches GPU-only format: "TYPE:COUNT" (e.g. "H100:4").
+    _GPU_ONLY_PATTERN = re.compile(
+        r'^(?P<accelerator_type>[\w\d-]+):(?P<accelerator_count>\d+)$')
+    # Matches CPU/memory format with optional accelerator suffix.
+    _FULL_PATTERN = re.compile(
+        r'^(?P<cpus>\d+(\.\d+)?)CPU--(?P<memory>\d+(\.\d+)?)GB'
+        r'(?:--(?P<accelerator_type>[\w\d-]+)'
+        r':(?P<accelerator_count>\d+))?$')
+
+    @classmethod
+    def is_valid_instance_type(cls, name: str) -> bool:
         """Returns whether the given name is a valid instance type."""
-        pattern = re.compile(
-            r'^(\d+(\.\d+)?CPU--\d+(\.\d+)?GB)(--[\w\d-]+:\d+)?$')
-        return bool(pattern.match(name))
+        return (bool(cls._FULL_PATTERN.match(name)) or
+                bool(cls._GPU_ONLY_PATTERN.match(name)))
 
     @classmethod
     def _parse_instance_type(
-            cls,
-            name: str) -> Tuple[float, float, Optional[int], Optional[str]]:
+        cls,
+        name: str,
+    ) -> Tuple[Optional[float], Optional[float], Optional[int], Optional[str]]:
         """Parses and returns resources from the given InstanceType name.
 
         Returns:
-            cpus | float: Number of CPUs
-            memory | float: Amount of memory in GB
-            accelerator_count | float: Number of accelerators
-            accelerator_type | str: Type of accelerator
+            cpus: Number of CPUs (None for GPU-only types)
+            memory: Amount of memory in GB (None for GPU-only types)
+            accelerator_count: Number of accelerators
+            accelerator_type: Type of accelerator
         """
-        pattern = re.compile(
-            r'^(?P<cpus>\d+(\.\d+)?)CPU--(?P<memory>\d+(\.\d+)?)GB(?:--(?P<accelerator_type>[\w\d-]+):(?P<accelerator_count>\d+))?$'  # pylint: disable=line-too-long
-        )
-        match = pattern.match(name)
+        # Try full format first (has CPU/memory).
+        match = cls._FULL_PATTERN.match(name)
         if match is not None:
             cpus = float(match.group('cpus'))
             memory = float(match.group('memory'))
@@ -377,15 +730,20 @@ class SlurmInstanceType:
             accelerator_type = match.group('accelerator_type')
             if accelerator_count is not None:
                 accelerator_count = int(accelerator_count)
-                # This is to revert the accelerator types with spaces back to
-                # the original format.
                 accelerator_type = str(accelerator_type).replace(' ', '_')
             else:
                 accelerator_count = None
                 accelerator_type = None
             return cpus, memory, accelerator_count, accelerator_type
-        else:
-            raise ValueError(f'Invalid instance name: {name}')
+
+        # Try GPU-only format (no CPU/memory).
+        match = cls._GPU_ONLY_PATTERN.match(name)
+        if match is not None:
+            accelerator_type = match.group('accelerator_type').replace(' ', '_')
+            accelerator_count = int(match.group('accelerator_count'))
+            return None, None, accelerator_count, accelerator_type
+
+        raise ValueError(f'Invalid instance name: {name}')
 
     @classmethod
     def from_instance_type(cls, name: str) -> 'SlurmInstanceType':
@@ -401,8 +759,8 @@ class SlurmInstanceType:
 
     @classmethod
     def from_resources(cls,
-                       cpus: float,
-                       memory: float,
+                       cpus: Optional[float],
+                       memory: Optional[float],
                        accelerator_count: Union[float, int] = 0,
                        accelerator_type: str = '') -> 'SlurmInstanceType':
         """Returns an instance name object from the given resources.
@@ -413,15 +771,16 @@ class SlurmInstanceType:
         NOTE: Should we take MIG management into account? See
         https://slurm.schedmd.com/gres.html#MIG_Management.
         """
-        name = f'{cpus}CPU--{memory}GB'
         # Round up accelerator_count if it is not an int.
-        accelerator_count = math.ceil(accelerator_count)
-        if accelerator_count > 0:
-            name += f'--{accelerator_type}:{accelerator_count}'
+        acc_count: Optional[int] = math.ceil(accelerator_count)
+        acc_type: Optional[str] = accelerator_type or None
+        if acc_count == 0:
+            acc_count = None
+            acc_type = None
         return cls(cpus=cpus,
                    memory=memory,
-                   accelerator_count=accelerator_count,
-                   accelerator_type=accelerator_type)
+                   accelerator_count=acc_count,
+                   accelerator_type=acc_type)
 
     def __str__(self):
         return self.name
@@ -476,15 +835,7 @@ def get_cluster_default_partition(cluster_name: str) -> Optional[str]:
             f'Failed to load SSH configuration from {DEFAULT_SLURM_PATH}: '
             f'{common_utils.format_exception(e)}') from e
 
-    client = slurm.SlurmClient(
-        ssh_config_dict['hostname'],
-        int(ssh_config_dict.get('port', 22)),
-        ssh_config_dict['user'],
-        get_identity_file(ssh_config_dict),
-        ssh_proxy_command=ssh_config_dict.get('proxycommand', None),
-        ssh_proxy_jump=ssh_config_dict.get('proxyjump', None),
-        identities_only=get_identities_only(ssh_config_dict),
-    )
+    client = make_slurm_client_from_config(ssh_config_dict, cluster_name)
 
     return client.get_default_partition()
 
@@ -528,7 +879,8 @@ def _check_cpu_mem_fits(
     does not track it as a consumable resource (CR_CPU, CR_Core, or
     CR_Socket), or (b) the user explicitly requested ``--memory 0``.
     """
-    skip_mem_check = candidate_instance_type.memory == 0
+    skip_mem_check = (candidate_instance_type.memory is None or
+                      candidate_instance_type.memory == 0)
 
     # We log max CPU and memory found on the GPU nodes for debugging.
     max_cpu = 0
@@ -542,9 +894,13 @@ def _check_cpu_mem_fits(
             max_cpu = node_cpus
             max_mem_gb = node_mem_gb
 
-        cpu_fits = node_cpus >= candidate_instance_type.cpus
-        mem_fits = (skip_mem_check or
-                    node_mem_gb >= candidate_instance_type.memory)
+        # GPU-only instance types have cpus=None / memory=None — skip the
+        # corresponding fit check and let the scheduler handle it.
+        req_cpus = candidate_instance_type.cpus
+        req_mem = candidate_instance_type.memory
+        cpu_fits = req_cpus is None or node_cpus >= req_cpus
+        mem_fits = skip_mem_check or (req_mem is not None and
+                                      node_mem_gb >= req_mem)
         if cpu_fits and mem_fits:
             return True, None
 
@@ -905,6 +1261,9 @@ def resolve_gres_gpu_type(
 
         node_acc_type, node_acc_count = get_gpu_type_and_count(node_info.gres)
         if node_acc_type is None:
+            # Skip non-GPU nodes and untyped-GRES nodes. Untyped-GRES
+            # clusters must be routed via gpu_partition_map config rather
+            # than name resolution.
             continue
         all_gpu_types[node_acc_type] = all_gpu_types.get(node_acc_type, 0) + 1
         if node_acc_count < requested_count:
@@ -961,15 +1320,8 @@ def _get_slurm_node_info_list(
         slurm_cluster_name = slurm_cluster_names[0]
     slurm_config_dict = slurm_config.lookup(slurm_cluster_name)
     logger.debug(f'Slurm config dict: {slurm_config_dict}')
-    slurm_client = slurm.SlurmClient(
-        slurm_config_dict['hostname'],
-        int(slurm_config_dict.get('port', 22)),
-        slurm_config_dict['user'],
-        get_identity_file(slurm_config_dict),
-        ssh_proxy_command=slurm_config_dict.get('proxycommand', None),
-        ssh_proxy_jump=slurm_config_dict.get('proxyjump', None),
-        identities_only=get_identities_only(slurm_config_dict),
-    )
+    slurm_client = make_slurm_client_from_config(slurm_config_dict,
+                                                 slurm_cluster_name)
     node_infos = slurm_client.info_nodes()
 
     if not node_infos:
@@ -992,13 +1344,14 @@ def _get_slurm_node_info_list(
             slurm_nodes_info[node_name]['partitions'].append(partition)
             continue
 
-        # Extract GPU info from GRES
+        # Extract GPU info from GRES.
+        # node_gpu_type is None for nodes with untyped GRES (e.g. 'gpu:4').
+        # The catalog and downstream consumers must handle None — untyped
+        # clusters are routed via gpu_partition_map config rather than
+        # advertising a synthetic accelerator type.
         node_gpu_type, total_gpus = get_gpu_type_and_count(gres_str)
-        if total_gpus > 0:
-            if node_gpu_type is not None:
-                node_gpu_type = canonicalize_raw_gpu_name(node_gpu_type)
-            else:
-                node_gpu_type = 'GPU'
+        if total_gpus > 0 and node_gpu_type is not None:
+            node_gpu_type = canonicalize_raw_gpu_name(node_gpu_type)
 
         # Get allocated GPUs
         allocated_gpus = 0
@@ -1053,7 +1406,11 @@ def slurm_node_info(
         node_list = _get_slurm_node_info_list(
             slurm_cluster_name=slurm_cluster_name)
     except (FileNotFoundError, RuntimeError, exceptions.NotSupportedError) as e:
-        logger.debug(f'Could not retrieve Slurm node info: {e}')
+        logger.warning(f'Could not retrieve Slurm node info: {e}')
+        return []
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(f'Could not retrieve Slurm node info '
+                       f'(SSH/auth failure?): {e}')
         return []
     return node_list
 
@@ -1106,20 +1463,9 @@ def get_partition_infos(cluster_name: str) -> Dict[str, slurm.SlurmPartition]:
         List of partition information.
     """
     try:
-        slurm_config = SSHConfig.from_path(
-            os.path.expanduser(DEFAULT_SLURM_PATH))
+        slurm_config = get_slurm_ssh_config()
         slurm_config_dict = slurm_config.lookup(cluster_name)
-
-        client = slurm.SlurmClient(
-            slurm_config_dict['hostname'],
-            int(slurm_config_dict.get('port', 22)),
-            slurm_config_dict['user'],
-            get_identity_file(slurm_config_dict),
-            ssh_proxy_command=slurm_config_dict.get('proxycommand', None),
-            ssh_proxy_jump=slurm_config_dict.get('proxyjump', None),
-            identities_only=get_identities_only(slurm_config_dict),
-        )
-
+        client = make_slurm_client_from_config(slurm_config_dict, cluster_name)
         partitions_info = client.get_partitions_info()
     except Exception as e:  # pylint: disable=broad-except
         raise ValueError(
@@ -1162,6 +1508,7 @@ def srun_sshd_command(
     unix_user: str,
     cluster_name_on_cloud: str,
     is_container_image: bool,
+    container_runtime: Optional[str] = None,
 ) -> str:
     """Build srun command for launching sshd -i inside a Slurm job.
 
@@ -1174,6 +1521,7 @@ def srun_sshd_command(
         unix_user: The Unix user for the job
         cluster_name_on_cloud: SkyPilot cluster name on Slurm side.
         is_container_image: Whether the cluster is on containers.
+        container_runtime: The container runtime ('pyxis' or 'podman-hpc').
 
     Returns:
         List of command arguments to be extended to ssh base command
@@ -1186,22 +1534,44 @@ def srun_sshd_command(
     # etc.) because sshd/dropbear spawns a fresh shell. Fix by capturing env
     # to a file and sourcing it.
 
+    if is_container_image and container_runtime == 'podman-hpc':
+        # For podman-hpc, Dropbear is already running persistently inside
+        # the container (started from the batch step's cgroup). Just
+        # forward stdin/stdout to it via socat.
+        return shlex.join([
+            'srun',
+            '--overlap',
+            '--quiet',
+            '--unbuffered',
+            '--jobid',
+            job_id,
+            '--nodes=1',
+            '--ntasks=1',
+            '--ntasks-per-node=1',
+            '-w',
+            target_node,
+            'podman-hpc',
+            'exec',
+            '-i',
+            podman_hpc_container_name(cluster_name_on_cloud),
+            'socat',
+            'STDIO',
+            f'TCP:127.0.0.1:{PODMAN_HPC_DROPBEAR_PORT}',
+        ])
+
     if is_container_image:
-        # Dropbear + socat bridge for container mode.
+        # Dropbear + socat bridge for pyxis/enroot container SSH.
         # See slurm-ray.yml.j2 for why we use Dropbear instead of OpenSSH.
         # Dropbear's -i (inetd) mode expects a socket fd on stdin, but srun
         # provides pipes. socat bridges stdin/stdout to a TCP socket.
         ssh_bootstrap_cmd = (
-            # Find dropbear in PATH
             'DROPBEAR=$(command -v dropbear); '
             'if [ -z "$DROPBEAR" ]; then '
             'echo "dropbear not found" >&2; exit 1; fi; '
-            # Find a free port in the ephemeral range
             'while :; do '
             'PORT=$((30000 + RANDOM % 30000)); '
             'ss -tln | awk \'{print $4}\' | grep -q ":$PORT$" || break; '
             'done; '
-            # Start dropbear and wait for it to bind
             '"$DROPBEAR" -F -s -R -p "127.0.0.1:$PORT" & '
             'DROPBEAR_PID=$!; '
             'trap "kill $DROPBEAR_PID 2>/dev/null" EXIT; '
