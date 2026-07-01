@@ -26,7 +26,10 @@ class TestVolumeCommands:
         monkeypatch.setattr('sky.client.cli.command._check_yaml_only', lambda x:
                             (True, mock_yaml_config, True, ''))
 
-        # Mock the volumes SDK
+        # Mock the volumes SDK. `validate` performs a real server call, so it
+        # must be mocked to keep this a hermetic unit test.
+        mock_validate = mock.MagicMock()
+        monkeypatch.setattr('sky.volumes.client.sdk.validate', mock_validate)
         mock_apply = mock.MagicMock(return_value='request-id')
         monkeypatch.setattr('sky.volumes.client.sdk.apply', mock_apply)
 
@@ -40,7 +43,7 @@ class TestVolumeCommands:
 
         # Test with YAML file
         result = cli_runner.invoke(command.volumes_apply, ['volume.yaml'])
-        assert not result.exit_code
+        assert not result.exit_code, result.output
         mock_apply.assert_called_once()
         mock_async_call.assert_called_once_with('request-id', False,
                                                 'sky.volumes.apply')
@@ -64,7 +67,10 @@ class TestVolumeCommands:
         monkeypatch.setattr('sky.client.cli.command._check_yaml_only', lambda x:
                             (False, None, False, ''))
 
-        # Mock the volumes SDK
+        # Mock the volumes SDK. `validate` performs a real server call, so it
+        # must be mocked to keep this a hermetic unit test.
+        mock_validate = mock.MagicMock()
+        monkeypatch.setattr('sky.volumes.client.sdk.validate', mock_validate)
         mock_apply = mock.MagicMock(return_value='request-id')
         monkeypatch.setattr('sky.volumes.client.sdk.apply', mock_apply)
 
@@ -85,7 +91,7 @@ class TestVolumeCommands:
             '--name', 'test-volume', '--infra', 'k8s', '--type', 'k8s-pvc',
             '--size', '100Gi'
         ])
-        assert not result.exit_code
+        assert not result.exit_code, result.output
         mock_apply.assert_called_once()
         mock_async_call.assert_called_once_with('request-id', False,
                                                 'sky.volumes.apply')

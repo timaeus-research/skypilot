@@ -13,4 +13,5 @@ tests
 .github
 sky/dashboard/node_modules
 sky/dashboard/.next
+.venv
 sky/dashboard/out

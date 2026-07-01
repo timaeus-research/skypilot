@@ -35,6 +35,7 @@ from sky.client import interactive_utils
 from sky.client import oauth as oauth_lib
 from sky.jobs import scheduler
 from sky.jobs import utils as managed_job_utils
+from sky.provision.slurm import utils as slurm_utils
 from sky.schemas.api import responses
 from sky.server import common as server_common
 from sky.server import constants as server_constants
@@ -243,6 +244,170 @@ def check(
     response = server_common.make_authenticated_request(
         'POST', '/check', json=json.loads(body.model_dump_json()))
     return server_common.get_request_id(response)
+
+
+@usage_lib.entrypoint
+@server_common.check_server_healthy_or_start
+@versions.minimal_api_version(server_constants.MIN_SETUP_SLURM_SSH_API_VERSION)
+@annotations.client_api
+def setup_slurm_ssh() -> None:
+    """Persist Slurm SSH credentials on the remote API server.
+
+    Reads ~/.sky/slurm/config locally, extracts the SSH key/cert/user/proxy,
+    and sends them to the API server so all subsequent Slurm operations work
+    without re-sending credentials.
+
+    Raises:
+        FileNotFoundError: If ~/.sky/slurm/config does not exist.
+        ValueError: If no skypilot_* SSH key is configured.
+        RuntimeError: If the API server rejects the request.
+    """
+    # 1. Read local Slurm SSH config
+    try:
+        slurm_config = slurm_utils.get_slurm_ssh_config()
+    except FileNotFoundError as exc:
+        with ux_utils.print_exception_no_traceback():
+            raise FileNotFoundError(
+                f'Slurm SSH config not found at '
+                f'{slurm_utils.DEFAULT_SLURM_PATH}.\n'
+                f'Create it first — see the SkyPilot Slurm docs.') from exc
+
+    # 2. Collect per-host credentials and find the shared private key.
+    identity_file = None
+    host_configs: list = []
+    earliest_cert_expiry: Optional[float] = None
+
+    for host in slurm_config.get_hostnames():
+        if host == '*':
+            continue
+        try:
+            ssh_dict = slurm_config.lookup(host)
+        except Exception:  # pylint: disable=broad-except
+            continue
+
+        # Find identity file (need at least one with skypilot_* prefix).
+        ifile = slurm_utils.get_identity_file(ssh_dict)
+        if ifile is not None:
+            basename = os.path.basename(os.path.expanduser(ifile))
+            if basename.startswith('skypilot_') and identity_file is None:
+                identity_file = ifile
+
+        ssh_user = ssh_dict.get('user')
+        if ssh_user is None:
+            continue  # Skip hosts without a User
+
+        cert_file = slurm_utils.get_certificate_file(ssh_dict)
+        cert_content = None
+        if cert_file:
+            cert_expanded = os.path.expanduser(cert_file)
+            try:
+                with open(cert_expanded, 'r', encoding='utf-8') as f:
+                    cert_content = f.read()
+                # Check expiry for each cert, track the earliest.
+                result = subprocess.run(  # pylint: disable=subprocess-run-check
+                    ['ssh-keygen', '-L', '-f', cert_expanded],
+                    capture_output=True,
+                    text=True,
+                    timeout=5)
+                if result.returncode == 0:
+                    expiry = _parse_cert_expiry(result.stdout)
+                    if expiry is not None:
+                        if (earliest_cert_expiry is None or
+                                expiry < earliest_cert_expiry):
+                            earliest_cert_expiry = expiry
+            except Exception:  # pylint: disable=broad-except
+                pass  # Best-effort
+
+        proxy_jump = slurm_utils.resolve_proxy_jump(ssh_dict.get('proxyjump'))
+        container_runtime = slurm_utils.get_container_runtime(ssh_dict)
+        resolved_hostname = slurm_utils.resolve_ssh_hostname(host)
+
+        host_configs.append(
+            payloads.SlurmHostCredentials(
+                hostname=host,
+                ssh_user=ssh_user,
+                certificate_content=cert_content,
+                proxy_jump=proxy_jump,
+                container_runtime=container_runtime,
+                resolved_hostname=resolved_hostname,
+            ))
+
+    if identity_file is None:
+        with ux_utils.print_exception_no_traceback():
+            raise ValueError(
+                'No skypilot_* SSH key found in '
+                f'{slurm_utils.DEFAULT_SLURM_PATH}.\n'
+                'Generate a dedicated key with:\n'
+                '  ssh-keygen -t ed25519 -f ~/.ssh/skypilot_slurm\n'
+                'Then add IdentityFile ~/.ssh/skypilot_slurm to your '
+                'Slurm SSH config.')
+    if not host_configs:
+        with ux_utils.print_exception_no_traceback():
+            raise ValueError('No Slurm hosts with a User found in '
+                             f'{slurm_utils.DEFAULT_SLURM_PATH}.\n'
+                             'Add a User line to each Host block.')
+
+    # 3. Read private key contents.
+    key_expanded = os.path.expanduser(identity_file)
+    slurm_utils.validate_identity_file_for_remote(key_expanded)
+    with open(key_expanded, 'r', encoding='utf-8') as f:
+        private_key_content = f.read()
+
+    # 4. Warn about certificate expiry.
+    if earliest_cert_expiry is not None:
+        now = time.time()
+        if earliest_cert_expiry < now:
+            click.echo(
+                f'{colorama.Fore.RED}Warning: SSH certificate '
+                f'has expired.{colorama.Style.RESET_ALL}',
+                err=True)
+        elif earliest_cert_expiry - now < 3600:
+            click.echo(
+                f'{colorama.Fore.YELLOW}Warning: SSH certificate '
+                f'expires within 1 hour.'
+                f'{colorama.Style.RESET_ALL}',
+                err=True)
+
+    # 5. POST to server
+    body = payloads.SetupSlurmSshBody(
+        private_key_content=private_key_content,
+        hosts=host_configs,
+        cert_expires_at=earliest_cert_expiry,
+    )
+    response = server_common.make_authenticated_request(
+        'POST', '/setup_slurm_ssh', json=json.loads(body.model_dump_json()))
+    if response.status_code != 200:
+        with ux_utils.print_exception_no_traceback():
+            raise RuntimeError(
+                f'Failed to setup Slurm SSH credentials on the API server: '
+                f'{response.text}')
+    click.echo(
+        ux_utils.finishing_message(
+            'Slurm SSH credentials configured on the API server.'))
+
+
+def _parse_cert_expiry(ssh_keygen_output: str) -> Optional[float]:
+    """Parse the expiry timestamp from ssh-keygen -L output.
+
+    Looks for a line like:
+        Valid: from 2026-03-29T10:00:00 to 2026-03-30T10:00:00
+    Returns the 'to' timestamp as a Unix epoch float, or None.
+    """
+    import datetime as _datetime  # pylint: disable=import-outside-toplevel
+
+    for line in ssh_keygen_output.splitlines():
+        line = line.strip()
+        if line.startswith('Valid:') and ' to ' in line:
+            _, _, to_part = line.partition(' to ')
+            to_str = to_part.strip()
+            # Try ISO format first, then common ssh-keygen formats
+            for fmt in ('%Y-%m-%dT%H:%M:%S', '%Y-%m-%dT%H:%M:%S%z'):
+                try:
+                    dt = _datetime.datetime.strptime(to_str, fmt)
+                    return dt.timestamp()
+                except ValueError:
+                    continue
+    return None
 
 
 @usage_lib.entrypoint
@@ -953,6 +1118,7 @@ def exec(  # pylint: disable=redefined-builtin
     dag, file_mounts_blob_id = client_common.upload_mounts_to_api_server(
         dag, workdir_only=True)
     dag_str = dag_utils.dump_dag_to_yaml_str(dag)
+
     body = payloads.ExecBody(
         task=dag_str,
         cluster_name=cluster_name,
@@ -1364,6 +1530,7 @@ def down(
     if graceful and version is not None and version < 32:
         logger.warning('`--graceful` is ignored because the server does '
                        'not support it yet.')
+
     body = payloads.StopOrDownBody(
         cluster_name=cluster_name,
         purge=purge,

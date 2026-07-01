@@ -760,3 +760,11 @@ Create a debug dump for troubleshooting. Creates a zip file containing logs, sta
 - `--recent-minutes` — Include resources active within the last N minutes.
 - `--output` — Output path for the dump file.
 - `--async` — Run the command asynchronously.
+
+### `sky setup-slurm-ssh`
+
+Persist Slurm SSH credentials on the remote API server.
+
+**Options:**
+
+- `--config` — Path to a config file or a single key-value pair. To add multiple key-value pairs add multiple flags (e.g. --config nested.key1=val1 --config nested.key2=val2).

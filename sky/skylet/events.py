@@ -75,6 +75,24 @@ class JobSchedulerEvent(SkyletEvent):
         job_lib.scheduler.schedule_step(force_update_jobs=True)
 
 
+class FastJobDispatchEvent(SkyletEvent):
+    """Frequently dispatches pending jobs that were enqueued without
+    a synchronous schedule_step (e.g., via JobLibCodeGen.queue_job_no_dispatch
+    from a Slurm srun --overlap step whose cgroup will be torn down).
+
+    Spawning the driver from the skylet's process tree (instead of the
+    submitter's) means it inherits the keep-alive sbatch's batch step
+    cgroup and survives SSH disconnects, network blips, and srun-step
+    cleanup.
+    """
+    EVENT_INTERVAL_SECONDS = 2
+
+    def _run(self):
+        # Light poll only — JobSchedulerEvent (every 300s) handles the
+        # heavier force_update_jobs path.
+        job_lib.scheduler.schedule_step(force_update_jobs=False)
+
+
 class ManagedJobEvent(SkyletEvent):
     """Skylet event for updating and scheduling managed jobs."""
     EVENT_INTERVAL_SECONDS = 300

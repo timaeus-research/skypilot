@@ -435,6 +435,21 @@ def get_server_url(host: Optional[str] = None) -> str:
     if host is not None:
         endpoint = f'http://{host}:46580'
 
+    # A jobs/serve controller process (marked by OVERRIDE_CONSOLIDATION_MODE,
+    # set at the controller entry point) must always reach the API server it is
+    # co-located with via the local endpoint. In consolidation mode the
+    # externally-reachable endpoint leaks into the controller's environment
+    # (e.g. the api_server_access endpoint injection on pool/replica tasks,
+    # see sky/jobs/client/sdk.py), which would otherwise route the controller's
+    # own launch/down calls through the authenticated public endpoint and fail
+    # with ApiServerAuthenticationError. The controller never talks to a remote
+    # API server for its own operations, so never honor the injected endpoint
+    # here. This is a no-op for non-consolidation (VM) controllers, whose
+    # controller task sets api_server_access=false and thus never receives the
+    # injected endpoint.
+    if os.environ.get(constants.OVERRIDE_CONSOLIDATION_MODE) is not None:
+        return endpoint.rstrip('/')
+
     url = os.environ.get(
         constants.SKY_API_SERVER_URL_ENV_VAR,
         skypilot_config.get_nested(('api_server', 'endpoint'), endpoint))

@@ -23,6 +23,15 @@ ALIAS_SUDO_TO_EMPTY_FOR_ROOT_CMD: str
 DEFAULT_SSH_CONTROL_NAME: str
 
 
+def proxyjump_to_proxycommand(
+    proxy_jump: str,
+    ssh_log_file: Optional[str] = ...,
+    ssh_private_key: Optional[str] = ...,
+    ssh_certificate_file: Optional[str] = ...,
+) -> str:
+    ...
+
+
 def ssh_options_list(
     ssh_private_key: Optional[str],
     ssh_control_name: Optional[str],
@@ -33,9 +42,11 @@ def ssh_options_list(
     connect_timeout: Optional[int] = ...,
     port: int = ...,
     disable_control_master: Optional[bool] = ...,
+    force_control_master: bool = ...,
     escape_percent_expand: bool = ...,
     ssh_log_file: Optional[str] = ...,
     disable_identities_only: bool = ...,
+    ssh_certificate_file: Optional[str] = ...,
 ) -> List[str]:
     ...
 
@@ -54,6 +65,9 @@ class CommandRunner:
         node: Tuple[Any, ...],
         **kwargs,
     ) -> None:
+        ...
+
+    def warmup_control_master(self) -> None:
         ...
 
     @typing.overload
@@ -208,9 +222,11 @@ class SSHCommandRunner(CommandRunner):
     port: int
     ssh_user: str
     ssh_private_key: Optional[str]
+    ssh_certificate_file: Optional[str]
     ssh_control_name: Optional[str]
     docker_user: str
     disable_control_master: Optional[bool]
+    force_control_master: bool
     port_forward_execute_remote_command: Optional[bool]
     enable_interactive_auth: bool
     disable_identities_only: bool
@@ -225,9 +241,11 @@ class SSHCommandRunner(CommandRunner):
         ssh_proxy_jump: Optional[str] = ...,
         docker_user: Optional[str] = ...,
         disable_control_master: Optional[bool] = ...,
+        force_control_master: bool = ...,
         port_forward_execute_remote_command: Optional[bool] = ...,
         enable_interactive_auth: bool = ...,
         disable_identities_only: bool = ...,
+        ssh_certificate_file: Optional[str] = ...,
     ) -> None:
         ...
 

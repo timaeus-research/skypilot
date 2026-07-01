@@ -139,6 +139,25 @@ def deserialize_exception(serialized: Any) -> Exception:
     return e
 
 
+class SSHCertificateExpiredError(Exception):
+    """SSH certificate has expired.
+
+    Raised before attempting SSH when the configured certificate file
+    has a validity period that has already ended. This gives a clear
+    error message instead of a cryptic SSH failure.
+    """
+
+
+class SSHError(Exception):
+    """Transient SSH connection failure.
+
+    Raised when an SSH command fails due to a connection-level error
+    (e.g. returncode 255, connection reset, kex_exchange_identification
+    failures). These are typically transient and should be retried rather
+    than treated as fatal.
+    """
+
+
 class CloudError(Exception):
     """Wraps cloud-specific errors into a SkyPilot exception."""
 
@@ -736,6 +755,15 @@ class ClientError(Exception):
     """Raised when a there is a client error occurs.
 
     If a request encounters a ClientError, it will not be retried to the server.
+    """
+    pass
+
+
+class SlurmSshSetupRequired(Exception):
+    """Raised when Slurm SSH credentials are not configured on the API server.
+
+    The user must run ``sky setup-slurm-ssh`` to persist their SSH key and
+    certificate on the server before Slurm operations will work.
     """
     pass
 

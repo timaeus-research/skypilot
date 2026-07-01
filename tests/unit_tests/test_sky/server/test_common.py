@@ -289,6 +289,63 @@ def test_get_dashboard_url():
         server_url='http://example.com') == 'http://example.com/dashboard'
 
 
+def test_get_server_url_reads_endpoint_env_var():
+    """get_server_url() must honor the SKYPILOT_API_SERVER_ENDPOINT env var.
+
+    Regression test: a refactor once dropped the env-var read, which
+    silently misrouted env-var-configured remote clients to localhost.
+    The env var is a documented way to point the client at a remote
+    API server (and is injected by jobs/client/sdk.py for tasks with
+    api_server_access).
+    """
+    from sky.skylet import constants
+    common.get_server_url.cache_clear()
+    with mock.patch.dict(
+            os.environ,
+        {constants.SKY_API_SERVER_URL_ENV_VAR: 'https://sky.example.com/'}):
+        assert common.get_server_url() == 'https://sky.example.com'
+    common.get_server_url.cache_clear()
+
+
+def test_get_server_url_controller_ignores_endpoint_env_var():
+    """A controller process must use the local API server, not the injected
+    external endpoint.
+
+    Regression test for the consolidation-mode pool/job failure: the
+    api_server_access endpoint injection (sky/jobs/client/sdk.py) leaks the
+    externally-reachable endpoint into the in-process controller's environment,
+    which would route the controller's own launch/down calls through the
+    authenticated public endpoint and fail with ApiServerAuthenticationError.
+    When OVERRIDE_CONSOLIDATION_MODE marks the process as a controller,
+    get_server_url() must ignore both SKYPILOT_API_SERVER_ENDPOINT and a
+    configured api_server.endpoint and resolve the local endpoint instead.
+    """
+    from sky.skylet import constants
+    external = 'https://sky.example.com/'
+
+    # 1) An injected SKYPILOT_API_SERVER_ENDPOINT env var is ignored in a
+    #    controller process.
+    common.get_server_url.cache_clear()
+    with mock.patch.dict(
+            os.environ, {
+                constants.SKY_API_SERVER_URL_ENV_VAR: external,
+                constants.OVERRIDE_CONSOLIDATION_MODE: 'true',
+            }):
+        assert common.get_server_url() == common.DEFAULT_SERVER_URL
+
+    # 2) A configured api_server.endpoint is ignored in a controller process,
+    #    even with no env var set.
+    common.get_server_url.cache_clear()
+    with mock.patch.dict(os.environ,
+                         {constants.OVERRIDE_CONSOLIDATION_MODE: 'true'}), \
+         mock.patch.object(common.skypilot_config,
+                           'get_nested',
+                           return_value=external):
+        os.environ.pop(constants.SKY_API_SERVER_URL_ENV_VAR, None)
+        assert common.get_server_url() == common.DEFAULT_SERVER_URL
+    common.get_server_url.cache_clear()
+
+
 def test_cookies_get_no_file(monkeypatch):
     """Test getting cookies from local file."""
 

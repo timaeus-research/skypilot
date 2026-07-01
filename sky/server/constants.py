@@ -10,7 +10,7 @@ from sky.skylet import constants
 # based on version info is needed.
 # For more details and code guidelines, refer to:
 # https://docs.skypilot.co/en/latest/developers/CONTRIBUTING.html#backward-compatibility-guidelines
-API_VERSION = 50  # bundle credentials with launch response
+API_VERSION = 51  # sky setup-slurm-ssh + bundle credentials with launch response
 
 # The minimum peer API version that the code should still work with.
 # Notes (dev):
@@ -52,6 +52,10 @@ MIN_LAUNCH_CREDENTIALS_API_VERSION = 50
 
 # Minimum ReplicaInfo._VERSION that supports Sky Batch workers.
 MIN_BATCH_REPLICA_INFO_VERSION = 3
+
+# Minimum server API version required for sky setup-slurm-ssh.
+# The setup_slurm_ssh endpoint first exists at API_VERSION 51.
+MIN_SETUP_SLURM_SSH_API_VERSION = 51
 
 # Prefix for API request names.
 REQUEST_NAME_PREFIX = 'sky.'

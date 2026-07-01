@@ -1958,6 +1958,10 @@ def get_config_schema():
                 'provision_timeout': {
                     'type': 'integer',
                 },
+                'poll_interval': {
+                    'type': 'number',
+                    'minimum': 2,
+                },
                 'pricing': _PRICING_SCHEMA,
                 'sbatch_options': _SBATCH_OPTIONS_SCHEMA,
                 'gpu_partition_map': _GPU_PARTITION_MAP_SCHEMA,
@@ -1978,6 +1982,16 @@ def get_config_schema():
                             },
                             'tmpdir': {
                                 'type': 'string',
+                            },
+                            'poll_interval': {
+                                'type': 'number',
+                                'minimum': 2,
+                            },
+                            'container_mounts': {
+                                'type': 'array',
+                                'items': {
+                                    'type': 'string',
+                                },
                             },
                             'pricing': _PRICING_SCHEMA,
                             'sbatch_options': _SBATCH_OPTIONS_SCHEMA,
@@ -2049,6 +2063,12 @@ def get_config_schema():
                 },
                 'create_instance_kwargs': {
                     'type': 'object',
+                },
+                'launch_timeout': {
+                    'type': 'number',
+                },
+                'post_launch_delay': {
+                    'type': 'number',
                 },
             }
         },

@@ -691,16 +691,21 @@ class SlurmCodeGen(TaskCodeGen):
         self,
         slurm_job_id: str,
         container_name: Optional[str],
+        is_podman_hpc: bool = False,
     ):
         """Initialize SlurmCodeGen.
 
         Args:
             slurm_job_id: The Slurm job ID, i.e. SLURM_JOB_ID
             container_name: pyxis container name, or None
+            is_podman_hpc: If True, driver runs inside the container (via
+                Dropbear SSH) and srun is not available. Commands are run
+                directly instead of being wrapped in srun.
         """
         super().__init__()
         self._slurm_job_id = slurm_job_id
         self._container_name = container_name
+        self._is_podman_hpc = is_podman_hpc
 
     def add_prologue(self, job_id: int) -> None:
         assert not self._has_prologue, 'add_prologue() called twice?'
@@ -840,12 +845,34 @@ class SlurmCodeGen(TaskCodeGen):
         streaming_msg = self._get_job_started_msg()
 
         container_flags = ''
+        container_cmd_prefix = ''
         if self._container_name is not None:
-            # --container-remap-root must be passed on every srun to get
-            # correct $HOME
-            container_flags = (
-                ' --container-remap-root'
-                f' --container-name={shlex.quote(self._container_name)}:exec')
+            if self._is_podman_hpc:
+                # podman-hpc: re-enter the persistent container via
+                # `podman-hpc exec`. This is a command prefix, not srun
+                # flags, inserted between srun args and `/bin/bash`.
+                # Unlike Pyxis :exec, which inherits env from the srun
+                # task transparently, `podman-hpc exec` runs the inner
+                # bash in an isolated env. Forward env vars the executor
+                # and user run scripts need:
+                #   - All SLURM_* via podman's wildcard env inheritance,
+                #     so user scripts see the same SLURM_* set Pyxis
+                #     users see (rank, nodelist, step ID, NODEID,
+                #     LOCALID, etc.).
+                #   - SKY_RUNTIME_DIR so SKY_SLURM_PYTHON_CMD finds the
+                #     venv's python via SKY_PYTHON_PATH_FILE.
+                container_cmd_prefix = (
+                    'podman-hpc exec -i '
+                    '--env "SLURM_*" '
+                    '--env "SKY_RUNTIME_DIR=$SKY_RUNTIME_DIR" '
+                    f'{shlex.quote(self._container_name)} ')
+            else:
+                # Pyxis: --container-name=foo:exec is an srun flag.
+                # --container-remap-root must be passed on every srun to
+                # get correct $HOME.
+                quoted_name = shlex.quote(self._container_name)
+                container_flags = (' --container-remap-root'
+                                   f' --container-name={quoted_name}:exec')
 
         self._code += [
             sky_env_vars_dict_str,
@@ -946,7 +973,7 @@ class SlurmCodeGen(TaskCodeGen):
                         "unset $(env | awk -F= '/^SLURM_/ && $1 !~ /^SLURM_CONF/ {{print $1}}') && "
                         f'srun --export=ALL --quiet --unbuffered --kill-on-bad-exit --jobid={self._slurm_job_id} '
                         f'--job-name=sky-{self.job_id}{{job_suffix}} --ntasks-per-node=1{container_flags} {{extra_flags}} '
-                        f'/bin/bash -c {{bash_cmd}}'
+                        f'{container_cmd_prefix}/bin/bash -c {{bash_cmd}}'
                     )
 
                     def cleanup():
@@ -1014,7 +1041,15 @@ class SlurmCodeGen(TaskCodeGen):
 
                     # --overlap as we have already secured allocation with the srun for the run section,
                     # and otherwise this srun would get blocked and deadlock.
-                    setup_flags = f'--overlap --nodes={self._setup_num_nodes}'
+                    # --network=no_vni: setup doesn't need high-speed
+                    # interconnect. On Cray Slingshot, an --overlap step
+                    # launched while an --exclusive parent step is holding
+                    # the allocation cannot allocate its own VNI and fails
+                    # with "Error configuring interconnect" before the task
+                    # runs. Skipping VNI allocation sidesteps the conflict.
+                    # The flag is parsed by the switch/hpe_slingshot plugin
+                    # and ignored by switch/none on non-Slingshot systems.
+                    setup_flags = f'--overlap --network=no_vni --nodes={self._setup_num_nodes}'
                     setup_srun, setup_cleanup = build_task_runner_cmd(
                         {self._setup_cmd!r}, setup_flags, {self._setup_log_dir!r}, {self._setup_envs!r},
                         is_setup=True
@@ -1064,5 +1099,10 @@ class SlurmCodeGen(TaskCodeGen):
                 returncodes = [int(result.get('return_code', 1))]
             else:
                 returncodes = [0]
+
+            # Write sentinel so log tailers on the login node know
+            # the driver is done (they can't query the in-container
+            # skylet DB).
+            print('{constants.SKY_JOB_DONE_SENTINEL}', flush=True)
             """),
         ]

@@ -2507,6 +2507,16 @@ class CloudVmRayResourceHandle(backends.backend.ResourceHandle):
             logger.warning(
                 f'Failed to cleanup SSH tunnel process {tunnel_info.pid}: {e}')
 
+    def is_slurm_podman_hpc(self) -> bool:
+        """Check if this is a Slurm cluster with podman-hpc runtime."""
+        if not isinstance(self.launched_resources.cloud, clouds.Slurm):
+            return False
+        cached_info = self.cached_cluster_info
+        return (cached_info is not None and
+                cached_info.provider_config is not None and
+                cached_info.provider_config.get('container_runtime')
+                == 'podman-hpc')
+
     def _open_and_update_skylet_tunnel(self) -> SSHTunnelInfo:
         """Opens an SSH tunnel to the Skylet on the head node,
         updates the cluster handle, and persists it to the database."""
@@ -3878,15 +3888,16 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
         if task.setup is None:
             return
         setup = task.setup
+
         # Sync the setup script up and run it.
         internal_ips = handle.internal_ips()
         remote_setup_file_name = f'/tmp/sky_setup_{self.run_timestamp}'
+        runners = handle.get_command_runners(avoid_ssh_control=True)
         # Need this `-i` option to make sure `source ~/.bashrc` work
         setup_cmd = f'/bin/bash -i {remote_setup_file_name} 2>&1'
         unset_ray_env_vars = ' && '.join(
             [f'unset {var}' for var in task_codegen.UNSET_RAY_ENV_VARS])
         setup_cmd = f'{unset_ray_env_vars}; {setup_cmd}'
-        runners = handle.get_command_runners(avoid_ssh_control=True)
 
         def _setup_node(node_id: int) -> None:
             setup_envs = task_lib.get_plaintext_envs_and_secrets(
@@ -4043,17 +4054,27 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
         remote_log_dir: Optional[str] = None,
     ) -> None:
         """Executes generated code on the head node."""
-        use_legacy = not handle.is_grpc_enabled_with_flag
-        file_name = f'sky_job_{job_id}'
-        script_path = os.path.join(SKY_REMOTE_APP_DIR, file_name)
         if remote_log_dir is None:
             remote_log_dir = self.log_dir
+
+        use_legacy = not handle.is_grpc_enabled_with_flag
+        file_name = f'sky_job_{job_id}'
+        # podman-hpc: host HOME (NFS cluster dir) and container HOME
+        # (bind-mounted node-local runtime dir) differ, so '~/.sky/sky_app/'
+        # resolves to different files in each context. Use the runtime
+        # dir's absolute path (populated into provider_config by the
+        # Slurm provisioner) which is bind-mounted at the same path in
+        # both.
+        app_dir = SKY_REMOTE_APP_DIR
+        if handle.is_slurm_podman_hpc():
+            cached_info = handle.cached_cluster_info
+            assert cached_info is not None and cached_info.provider_config
+            runtime_dir = cached_info.provider_config['skypilot_runtime_dir']
+            app_dir = f'{runtime_dir}/.sky/sky_app'
+        script_path = os.path.join(app_dir, file_name)
         remote_log_path = os.path.join(remote_log_dir, 'run.log')
 
-        def _dump_code_to_file(codegen: str,
-                               target_dir: str = SKY_REMOTE_APP_DIR) -> None:
-            runners = handle.get_command_runners()
-            head_runner = runners[0]
+        def _dump_code_to_file(codegen: str, target_dir: str = app_dir) -> None:
             with tempfile.NamedTemporaryFile('w', prefix='sky_app_') as fp:
                 fp.write(codegen)
                 fp.flush()
@@ -4061,6 +4082,8 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                 # We choose to sync code + exec, because the alternative of
                 # 'ray submit' may not work as it may use system python
                 # (python2) to execute the script. Happens for AWS.
+                runners = handle.get_command_runners()
+                head_runner = runners[0]
                 head_runner.rsync_driver(source=fp.name,
                                          target=script_path,
                                          up=True,
@@ -4077,19 +4100,25 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
             # Do not use &>, which is not POSIX and may not work.
             # Note that the order of ">filename 2>&1" matters.
             f'> {remote_log_path} 2>&1')
-        code = job_lib.JobLibCodeGen.queue_job(job_id, job_submit_cmd)
-
-        # For Slurm, we need to wait for the job to complete before exiting,
-        # because Slurm's proctrack/cgroup kills all processes when the srun
-        # job step ends, including child processes launched as a separate
-        # process group.
-        # So this keeps srun alive so the job driver process that was spawned
-        # (and runs in the background) by job_lib.JobScheduler.schedule_step()
-        # does not get killed.
-        # Note: proctrack/cgroup is enabled by default on Nebius' Managed
-        # Soperator.
         is_slurm = isinstance(handle.launched_resources.cloud, clouds.Slurm)
-        if is_slurm:
+        # For Slurm-podman-hpc we use queue_job_no_dispatch: insert
+        # into pending_jobs but do NOT spawn the driver synchronously.
+        # If we did, the driver would inherit the srun --overlap step's
+        # cgroup and be killed when the step ends (nohup does not
+        # escape cgroups). The skylet (running in the keep-alive
+        # sbatch's batch step) picks up the pending job via its
+        # FastJobDispatchEvent and spawns the driver as its own
+        # child, so the driver survives SSH disconnects and outlives
+        # any single submission.
+        if handle.is_slurm_podman_hpc():
+            code = job_lib.JobLibCodeGen.queue_job_no_dispatch(
+                job_id, job_submit_cmd)
+        else:
+            code = job_lib.JobLibCodeGen.queue_job(job_id, job_submit_cmd)
+
+        # For Slurm pyxis (legacy path) we keep wait_for_job_completion
+        # to hold the srun job step open while the driver runs.
+        if is_slurm and not handle.is_slurm_podman_hpc():
             wait_code = job_lib.JobLibCodeGen.wait_for_job(job_id)
             code = code + ' && ' + wait_code
 
@@ -4168,15 +4197,22 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                 _dump_code_to_file(codegen)
                 job_submit_cmd = f'{mkdir_code} && {code}'
 
-            # For Slurm, run in background so that SSH returns immediately.
-            # This is needed because we add the wait_for_job code above which
-            # makes the command block until the job completes.
+            # For Pyxis the cmd ends with wait_for_job_completion (to
+            # keep the srun step alive while the driver runs), so we
+            # need run_in_background=True for SSH to return without
+            # blocking for the full job duration. For podman-hpc the
+            # cmd is short (queue_job_no_dispatch — just inserts into
+            # pending_jobs and returns; the skylet spawns the driver),
+            # so we run synchronously. We've also observed
+            # run_in_background=True silently fails on the podman-hpc
+            # path for reasons not yet diagnosed.
+            run_in_bg = is_slurm and not handle.is_slurm_podman_hpc()
             returncode, stdout, stderr = self.run_on_head(
                 handle,
                 job_submit_cmd,
                 stream_logs=False,
                 require_outputs=True,
-                run_in_background=is_slurm)
+                run_in_background=run_in_bg)
             # Happens when someone calls `sky exec` but remote is outdated for
             # running a job. Necessitating calling `sky launch`.
             backend_utils.check_stale_runtime_on_remote(returncode, stderr,
@@ -4192,13 +4228,13 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                     f'Output: {output}')
                 _dump_code_to_file(codegen)
                 job_submit_cmd = f'{mkdir_code} && {code}'
-                # See comment above for why run_in_background=is_slurm.
+                # See comment above for why run_in_background.
                 returncode, stdout, stderr = self.run_on_head(
                     handle,
                     job_submit_cmd,
                     stream_logs=False,
                     require_outputs=True,
-                    run_in_background=is_slurm)
+                    run_in_background=run_in_bg)
 
             subprocess_utils.handle_returncode(
                 returncode,
@@ -4765,6 +4801,98 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
             The exit code of the tail command. Returns code 100 if the job has
             failed. See exceptions.JobExitCode for possible return codes.
         """
+        # For Slurm podman-hpc: tail logs directly from NFS via the
+        # login node SSH runner, bypassing the poll queue. Log files
+        # are at sky_cluster_home_dir/sky_logs/ on NFS, readable from
+        # the login node without entering the container.
+        if handle.is_slurm_podman_hpc():
+            runners = handle.get_command_runners()
+            head_runner = runners[0]
+            # Construct tail command using the log path pattern.
+            # Log dir is ~/sky_logs/{job_id}-{name}/ but we don't know
+            # the name, so use a glob. Resolve job_id=None to latest.
+            log_dir = constants.SKY_LOGS_DIRECTORY
+            # Resolve the concrete run.log path on the login node. We can't
+            # query the skylet job DB from here (its gRPC port is only
+            # reachable inside the container), so fall back to the on-NFS
+            # log directory layout. When job_id is None we pick the most
+            # recently modified log dir. In both cases the resolution must
+            # FAIL LOUDLY (nonzero exit) when no log file is found, so a
+            # missing log is never reported as a clean success.
+            if job_id is None:
+                # Pick the latest log dir by modification time. If no dir
+                # matches, ``ls -td`` prints nothing and head -1 is empty,
+                # so log_file becomes the bare "run.log"; the [ ! -f ]
+                # guard below then makes the command fail.
+                resolve_log = (f'log_file="$(ls -td {log_dir}/*/ 2>/dev/null | '
+                               f'head -1)run.log"')
+            else:
+                resolve_log = (
+                    f'log_file="$(ls -t {log_dir}/{job_id}-*/run.log '
+                    f'2>/dev/null | head -1)"')
+            # Build tail command. When following, watch for the
+            # job-done sentinel that the driver appends to run.log
+            # on exit. We can't use gRPC TailLogs because the
+            # skylet's gRPC port is only reachable inside the
+            # container, not from the login node.
+            tail_parts = ['tail']
+            if tail > 0:
+                tail_parts.extend(['-n', str(tail)])
+            if follow:
+                tail_parts.append('-f')
+            # Use "$log_file" (resolved above) instead of a raw glob so a
+            # missing/empty match makes tail exit nonzero.
+            tail_pipeline = f'{" ".join(tail_parts)} "$log_file" 2>/dev/null'
+            if follow:
+                # Pipe through sed to stop after the sentinel line.
+                sentinel = constants.SKY_JOB_DONE_SENTINEL
+                sed_script = f'/{sentinel}/q;p'
+                tail_pipeline += f' | sed -n {shlex.quote(sed_script)}'
+                # A shell pipeline's exit code is its LAST stage (sed),
+                # which exits 0 even if tail failed on a missing/empty log
+                # or the stream died -> 0 == JobExitCode.SUCCEEDED, which
+                # would silently truncate streaming and mask SSH/log
+                # errors as clean success. Capture tail's own exit code
+                # via ${PIPESTATUS[0]} and propagate it, except for SIGPIPE
+                # (141): that is the expected outcome of a clean
+                # sentinel-triggered ``sed q`` closing the pipe, so it
+                # counts as success.
+                tail_cmd = (f'{tail_pipeline}; __tail_ec=${{PIPESTATUS[0]}}; '
+                            f'if [ "$__tail_ec" -eq 141 ]; then exit 0; fi; '
+                            f'exit "$__tail_ec"')
+            else:
+                # No pipe: tail's exit code is already the command's exit
+                # code, so just propagate it directly.
+                tail_cmd = tail_pipeline
+            # Fail before tailing if no concrete log file was resolved.
+            tail_cmd = (f'{resolve_log}; '
+                        f'if [ -z "$log_file" ] || [ ! -f "$log_file" ]; then '
+                        f'echo "No log file found for job in {log_dir}" >&2; '
+                        f'exit {int(exceptions.JobExitCode.FAILED)}; fi; '
+                        f'{tail_cmd}')
+            if threading.current_thread() is threading.main_thread():
+                signal.signal(signal.SIGINT, backend_utils.interrupt_handler)
+                signal.signal(signal.SIGTSTP, backend_utils.stop_handler)
+            try:
+                final = head_runner.run_driver(
+                    tail_cmd,
+                    stream_logs=stream_logs,
+                    process_stream=process_stream,
+                    require_outputs=require_outputs,
+                    ssh_mode=command_runner.SshMode.INTERACTIVE,
+                )
+            except SystemExit as e:
+                final = e.code
+            except exceptions.CommandError as e:
+                if e.returncode == 255:
+                    raise exceptions.SSHError(
+                        f'SSH connection failed during log tailing: {e}') from e
+                raise
+            except Exception as e:
+                raise exceptions.SSHError(
+                    f'SSH connection failed during log tailing: {e}') from e
+            return final
+
         offset = tail_offset if tail_offset is not None else 0
         if handle.is_grpc_enabled_with_flag:
             last_exit_code = 0
@@ -5767,7 +5895,6 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
                 fetched.
         """
         # This will try to fetch the head node IP if it is not cached.
-
         runners = handle.get_command_runners()
         head_runner = runners[0]
         if under_remote_workdir:
@@ -6461,14 +6588,20 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
             assert (slurm_job_id
                     is not None), ('job_id tag not found in head instance')
             container_image = handle.launched_resources.extract_docker_image()
+            is_podman_hpc = handle.is_slurm_podman_hpc()
             container_name = None
             if container_image is not None:
-                container_name = slurm_utils.pyxis_container_name(
-                    handle.cluster_name_on_cloud)
+                if is_podman_hpc:
+                    container_name = slurm_utils.podman_hpc_container_name(
+                        handle.cluster_name_on_cloud)
+                else:
+                    container_name = slurm_utils.pyxis_container_name(
+                        handle.cluster_name_on_cloud)
 
             return task_codegen.SlurmCodeGen(
                 slurm_job_id,
                 container_name,
+                is_podman_hpc=is_podman_hpc,
             )
         else:
             return task_codegen.RayCodeGen()

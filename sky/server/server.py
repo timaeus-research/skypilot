@@ -2938,6 +2938,8 @@ async def slurm_job_ssh_proxy(websocket: fastapi.WebSocket,
     login_node_key = login_node_ssh_config.get('private_key', None)
     login_node_proxy_command = login_node_ssh_config.get('proxycommand', None)
     login_node_proxy_jump = login_node_ssh_config.get('proxyjump', None)
+    login_node_certificate_file = login_node_ssh_config.get(
+        'certificate_file', None)
 
     login_node_runner = command_runner.SSHCommandRunner(
         (login_node_host, login_node_port),
@@ -2945,6 +2947,7 @@ async def slurm_job_ssh_proxy(websocket: fastapi.WebSocket,
         login_node_key,
         ssh_proxy_command=login_node_proxy_command,
         ssh_proxy_jump=login_node_proxy_jump,
+        ssh_certificate_file=login_node_certificate_file,
     )
 
     ssh_cmd = login_node_runner.ssh_base_command(
@@ -2969,6 +2972,7 @@ async def slurm_job_ssh_proxy(websocket: fastapi.WebSocket,
 
     # Run sshd inside the Slurm job "container" via srun, such that it inherits
     # the resource constraints of the Slurm job.
+    container_runtime = provider_config.get('container_runtime', None)
     is_container_image = handle.launched_resources.extract_docker_image(
     ) is not None
     ssh_cmd += [
@@ -2979,6 +2983,7 @@ async def slurm_job_ssh_proxy(websocket: fastapi.WebSocket,
                 login_node_user,
                 handle.cluster_name_on_cloud,
                 is_container_image,
+                container_runtime=container_runtime,
             ))
     ]
 
@@ -3057,6 +3062,42 @@ async def slurm_job_ssh_proxy(websocket: fastapi.WebSocket,
                 await stderr_task
             except asyncio.CancelledError:
                 pass
+
+
+@app.post('/setup_slurm_ssh')
+async def setup_slurm_ssh(
+    request: fastapi.Request,
+    body: payloads.SetupSlurmSshBody,
+) -> dict:
+    """Persist Slurm SSH credentials for the calling user.
+
+    This is a synchronous endpoint (no scheduler) — it just writes
+    key/cert/config files to the per-user directory on disk.
+    """
+    # Use authenticated user ID if available (matches what the executor
+    # sets for scheduled requests like sky check / sky launch).
+    auth_user = getattr(request.state, 'auth_user', None)
+    user_hash = auth_user.id if auth_user is not None else body.user_hash
+    logger.info('setup_slurm_ssh: user_hash=%s (auth=%s, body=%s)',
+                user_hash[:8] if user_hash else None,
+                auth_user.id[:8] if auth_user is not None else None,
+                body.user_hash[:8] if body.user_hash else None)
+    if not user_hash:
+        raise fastapi.HTTPException(status_code=400,
+                                    detail='Missing user_hash in env_vars')
+    # Convert pydantic models to dicts for the persist function.
+    hosts = [h.model_dump() for h in body.hosts] if body.hosts else None
+    user_dir = slurm_utils.persist_slurm_ssh_credentials(
+        user_hash=user_hash,
+        private_key_content=body.private_key_content,
+        hosts=hosts,
+        cert_expires_at=body.cert_expires_at,
+        # Legacy single-host fields (backward compat with old clients).
+        ssh_user=body.ssh_user,
+        certificate_content=body.certificate_content,
+        proxy_jump=body.proxy_jump,
+    )
+    return {'status': 'ok', 'user_dir': user_dir}
 
 
 @app.websocket('/ssh-interactive-auth')

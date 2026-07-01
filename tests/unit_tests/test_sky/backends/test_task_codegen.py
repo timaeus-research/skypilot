@@ -229,6 +229,43 @@ def test_slurm_codegen_with_container():
                                     testdata_dir=SLURM_TESTDATA_DIR)
 
 
+def test_slurm_codegen_with_podman_hpc():
+    codegen = task_codegen.SlurmCodeGen(
+        slurm_job_id='12345',
+        container_name=slurm_utils.podman_hpc_container_name('test-cluster'),
+        is_podman_hpc=True,
+    )
+    codegen.add_prologue(job_id=2)
+
+    resources_dict = {'CPU': 2.0}
+    task_env_vars = {}
+
+    codegen.add_setup(
+        1,
+        resources_dict=resources_dict,
+        stable_cluster_internal_ips=['10.0.0.1'],
+        env_vars=task_env_vars,
+        log_dir='/sky/logs',
+        setup_cmd=None,
+    )
+
+    codegen.add_task(
+        1,
+        bash_script='echo hello',
+        task_name='hello',
+        resources_dict={'CPU': 1.0},
+        log_dir='/sky/logs/tasks',
+        env_vars=task_env_vars,
+    )
+
+    codegen.add_epilogue()
+
+    result = codegen.build()
+    assert_codegen_matches_snapshot('slurm_codegen_with_podman_hpc',
+                                    result,
+                                    testdata_dir=SLURM_TESTDATA_DIR)
+
+
 class TestRcloneFlushScript:
     """Unit tests for the rclone flush script output format."""
 
