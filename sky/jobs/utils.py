@@ -441,12 +441,15 @@ async def get_job_status(
         status = list(statuses.values())[0]
         _log_job_status(status)
         return status, None
-    except (exceptions.CommandError, grpc.RpcError, grpc.FutureTimeoutError,
-            ValueError, TypeError, asyncio.TimeoutError) as e:
+    except (exceptions.CommandError, exceptions.SSHError, grpc.RpcError,
+            grpc.FutureTimeoutError, ValueError, TypeError,
+            asyncio.TimeoutError) as e:
         # Note: Each of these exceptions has some additional conditions to
         # limit how we handle it and whether or not we catch it.
         potential_transient_error_reason = None
-        if isinstance(e, exceptions.CommandError):
+        if isinstance(e, exceptions.SSHError):
+            potential_transient_error_reason = f'SSH error: {e}'
+        elif isinstance(e, exceptions.CommandError):
             returncode = e.returncode
             potential_transient_error_reason = (f'Returncode: {returncode}. '
                                                 f'{e.detailed_reason}')
@@ -1597,30 +1600,44 @@ def stream_logs_by_id(
                     managed_job_state.ManagedJobStatus.RUNNING)
             assert isinstance(handle, backends.CloudVmRayResourceHandle), handle
             status_display.stop()
-            returncode = None
-            if managed_job_runtime.is_registered():
-                returncode = managed_job_runtime.tail_logs(
-                    handle,
-                    backend=backend,
-                    job_id=job_id,
-                    task_id=task_id,
-                    job_id_on_cluster=job_id_to_tail,
-                    follow=follow,
-                    tail=tail,
-                    tail_offset=tail_offset)
-            if returncode is None:
-                # OSS default: stream via backend.tail_logs (skylet/SSH/gRPC).
-                # require_outputs defaults to False, so the return is int
-                # (not Tuple[int, str, str]).
-                tail_param = tail if tail is not None else 0
-                returncode = typing.cast(
-                    int,
-                    backend.tail_logs(handle,
-                                      job_id=job_id_to_tail,
-                                      managed_job_id=job_id,
-                                      follow=follow,
-                                      tail=tail_param,
-                                      tail_offset=tail_offset))
+            try:
+                returncode = None
+                if managed_job_runtime.is_registered():
+                    returncode = managed_job_runtime.tail_logs(
+                        handle,
+                        backend=backend,
+                        job_id=job_id,
+                        task_id=task_id,
+                        job_id_on_cluster=job_id_to_tail,
+                        follow=follow,
+                        tail=tail,
+                        tail_offset=tail_offset)
+                if returncode is None:
+                    # OSS default: stream via backend.tail_logs
+                    # (skylet/SSH/gRPC). require_outputs defaults to False,
+                    # so the return is int (not Tuple[int, str, str]).
+                    tail_param = tail if tail is not None else 0
+                    returncode = typing.cast(
+                        int,
+                        backend.tail_logs(handle,
+                                          job_id=job_id_to_tail,
+                                          managed_job_id=job_id,
+                                          follow=follow,
+                                          tail=tail_param,
+                                          tail_offset=tail_offset))
+            except exceptions.SSHError:
+                logger.warning('SSH connection lost during log tailing. '
+                               'Retrying...')
+                time.sleep(JOB_STATUS_CHECK_GAP_SECONDS)
+                latest_task_id, managed_job_status = (
+                    managed_job_state.get_latest_task_id_status(job_id))
+                if filtered_task_id is not None:
+                    latest_task_id = filtered_task_id
+                assert managed_job_status is not None, (job_id, latest_task_id,
+                                                        managed_job_status)
+                assert latest_task_id is not None, (job_id, latest_task_id)
+                task_id = latest_task_id
+                continue
             if returncode in [rc.value for rc in exceptions.JobExitCode]:
                 # If the log tailing exits with a known exit code we can safely
                 # break the loop because it indicates the tailing process

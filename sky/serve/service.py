@@ -27,6 +27,7 @@ from sky.serve import load_balancer
 from sky.serve import replica_managers
 from sky.serve import serve_state
 from sky.serve import serve_utils
+from sky.server import common as server_common
 from sky.skylet import constants as skylet_constants
 from sky.utils import auth_utils
 from sky.utils import common_utils
@@ -344,6 +345,23 @@ def _start(service_name: str, tmp_task_yaml: str, job_id: int, entrypoint: str):
     # Already checked before submit to controller.
     assert task.service is not None, task
     service_spec = task.service
+
+    # In consolidation mode this serve service process runs on the API server
+    # host and must reach the API server via the local endpoint, not the
+    # externally-reachable endpoint configured for clients. Mark this process as
+    # a controller (mirrors sky/serve/controller.py::run_controller) so
+    # get_server_url() resolves locally for every operation this process drives
+    # -- crucially the teardown path: _cleanup() runs terminate_cluster ->
+    # sdk.down here in the _start process (not the run_controller child), so
+    # without this its terminate calls hit the authenticated public endpoint
+    # and fail with ApiServerAuthenticationError, leaving replicas in
+    # FAILED_CLEANUP.
+    # Gated on consolidation so non-consolidation (VM) controllers, which run
+    # their own local API server and never receive the injected endpoint, are
+    # unaffected.
+    if serve_utils.is_consolidation_mode(service_spec.pool):
+        os.environ[skylet_constants.OVERRIDE_CONSOLIDATION_MODE] = 'true'
+        server_common.get_server_url.cache_clear()
 
     service_dir = os.path.expanduser(
         serve_utils.generate_remote_service_dir_name(service_name))

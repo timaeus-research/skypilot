@@ -21,6 +21,7 @@ from sky.serve import autoscalers
 from sky.serve import replica_managers
 from sky.serve import serve_state
 from sky.serve import serve_utils
+from sky.server import common as server_common
 from sky.skylet import constants
 from sky.utils import common_utils
 from sky.utils import context_utils
@@ -290,6 +291,13 @@ class SkyServeController:
 def run_controller(service_name: str, service_spec: serve.SkyServiceSpec,
                    version: int, controller_host: str, controller_port: int):
     os.environ[constants.OVERRIDE_CONSOLIDATION_MODE] = 'true'
+    # get_server_url() is lru-cached at global scope and may have been populated
+    # during module import (before OVERRIDE_CONSOLIDATION_MODE was set above).
+    # Clear it so the controller resolves the local (co-located) API server
+    # endpoint rather than any injected external endpoint. See
+    # sky/server/common.py::get_server_url for why a controller must never use
+    # the externally-reachable endpoint for its own operations.
+    server_common.get_server_url.cache_clear()
     # Hijack sys.stdout/stderr to be context aware.
     context_utils.hijack_sys_attrs()
     controller = SkyServeController(service_name, service_spec, version,

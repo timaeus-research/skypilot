@@ -1077,3 +1077,64 @@ class TestDownloadLogsForCancelledJob:
                 0, mock_handle_0, None)
             controller.download_log_and_stream.assert_any_call(
                 1, mock_handle_1, None)
+
+
+class TestMonitorLoopPoolCapacityFailOpen:
+    """The pool-capacity gate must fail open: if computing at-capacity
+    pools raises, monitor_loop survives and admits jobs with no exclusion
+    for that iteration."""
+
+    @pytest.mark.asyncio
+    async def test_fail_open_on_capacity_error(self):
+        manager = ControllerManager('test-controller-uuid')
+
+        get_waiting_mock = AsyncMock(return_value=None)
+        # Stop the loop at the first "no waiting job" sleep.
+        sleep_mock = AsyncMock(side_effect=asyncio.CancelledError)
+
+        with patch(
+                'sky.jobs.controller.managed_job_state'
+                '.get_distinct_waiting_pools',
+                side_effect=RuntimeError('serve db down')), \
+             patch(
+                'sky.jobs.controller.managed_job_state'
+                '.get_waiting_job_async', get_waiting_mock), \
+             patch(
+                'sky.utils.controller_utils.get_number_of_jobs_controllers',
+                return_value=1), \
+             patch('sky.jobs.controller.asyncio.sleep', sleep_mock):
+            with pytest.raises(asyncio.CancelledError):
+                await manager.monitor_loop()
+
+        # The claim was still attempted, with an empty exclusion set
+        # (pre-gate behavior for this iteration), instead of crashing.
+        get_waiting_mock.assert_awaited_once()
+        assert get_waiting_mock.await_args.kwargs['excluded_pools'] == set()
+
+    @pytest.mark.asyncio
+    async def test_full_pools_passed_to_claim(self):
+        manager = ControllerManager('test-controller-uuid')
+
+        get_waiting_mock = AsyncMock(return_value=None)
+        sleep_mock = AsyncMock(side_effect=asyncio.CancelledError)
+
+        with patch(
+                'sky.jobs.controller.managed_job_state'
+                '.get_distinct_waiting_pools',
+                return_value={'poolA', 'poolB'}), \
+             patch(
+                'sky.jobs.controller.scheduler.get_pools_at_capacity',
+                return_value={'poolA'}) as capacity_mock, \
+             patch(
+                'sky.jobs.controller.managed_job_state'
+                '.get_waiting_job_async', get_waiting_mock), \
+             patch(
+                'sky.utils.controller_utils.get_number_of_jobs_controllers',
+                return_value=1), \
+             patch('sky.jobs.controller.asyncio.sleep', sleep_mock):
+            with pytest.raises(asyncio.CancelledError):
+                await manager.monitor_loop()
+
+        capacity_mock.assert_called_once_with({'poolA', 'poolB'})
+        get_waiting_mock.assert_awaited_once()
+        assert get_waiting_mock.await_args.kwargs['excluded_pools'] == {'poolA'}

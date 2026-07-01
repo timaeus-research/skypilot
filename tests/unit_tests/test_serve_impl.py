@@ -144,3 +144,74 @@ class TestApplyRefusesTerminalStates:
                     p.stop()
         mock_up.assert_called_once()
         mock_update.assert_not_called()
+
+
+class TestStatusConsolidationFastPath:
+    """In consolidation mode (LocalResourcesHandle), `status` should query
+    the local state DB directly instead of spawning a `python -c` subprocess
+    via run_on_head, which pays ~1s of `import sky` per call."""
+
+    def _status_patches(self, handle):
+        return [
+            mock.patch('sky.serve.server.impl.backend_utils.'
+                       'check_network_connection'),
+            mock.patch('sky.serve.server.impl.controller_utils.'
+                       'get_controller_for_pool'),
+            mock.patch(
+                'sky.serve.server.impl.backend_utils.'
+                'is_controller_accessible',
+                return_value=handle),
+        ]
+
+    def test_local_handle_skips_run_on_head(self):
+        handle = mock.MagicMock(spec=backends.LocalResourcesHandle)
+        handle.is_grpc_enabled_with_flag = False
+        records = [{'name': 'p', 'load_balancer_port': None}]
+        patches = self._status_patches(handle)
+        with mock.patch(
+                'sky.serve.server.impl.serve_utils.'
+                'get_service_status_encoded',
+                return_value='payload') as mock_encoded, \
+             mock.patch(
+                 'sky.serve.server.impl.serve_utils.load_service_status',
+                 return_value=records) as mock_load, \
+             mock.patch(
+                 'sky.serve.server.impl.backend_utils.'
+                 'get_backend_from_handle') as mock_get_backend:
+            for p in patches:
+                p.start()
+            try:
+                result = impl.status(None, pool=True)
+            finally:
+                for p in patches:
+                    p.stop()
+        mock_encoded.assert_called_once_with(None, pool=True)
+        mock_load.assert_called_once_with('payload')
+        mock_get_backend.assert_not_called()
+        assert result[0]['name'] == 'p'
+
+    def test_remote_handle_still_uses_run_on_head(self):
+        handle = mock.MagicMock(spec=backends.CloudVmRayResourceHandle)
+        handle.is_grpc_enabled_with_flag = False
+        backend = _backend_mock()
+        backend.run_on_head.return_value = (0, 'payload', '')
+        patches = self._status_patches(handle)
+        with mock.patch(
+                'sky.serve.server.impl.backend_utils.'
+                'get_backend_from_handle',
+                return_value=backend), \
+             mock.patch(
+                 'sky.serve.server.impl.serve_utils.'
+                 'get_service_status_encoded') as mock_encoded, \
+             mock.patch(
+                 'sky.serve.server.impl.serve_utils.load_service_status',
+                 return_value=[]):
+            for p in patches:
+                p.start()
+            try:
+                impl.status(None, pool=True)
+            finally:
+                for p in patches:
+                    p.stop()
+        backend.run_on_head.assert_called_once()
+        mock_encoded.assert_not_called()

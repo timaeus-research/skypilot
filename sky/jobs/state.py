@@ -77,7 +77,7 @@ spot_table = sqlalchemy.Table(
     sqlalchemy.Column('job_name', sqlalchemy.Text),
     sqlalchemy.Column('resources', sqlalchemy.Text),
     sqlalchemy.Column('submitted_at', sqlalchemy.Float),
-    sqlalchemy.Column('status', sqlalchemy.Text),
+    sqlalchemy.Column('status', sqlalchemy.Text, index=True),
     sqlalchemy.Column('run_timestamp', sqlalchemy.Text),
     sqlalchemy.Column('start_at', sqlalchemy.Float, server_default=None),
     sqlalchemy.Column('end_at', sqlalchemy.Float, server_default=None),
@@ -138,10 +138,11 @@ job_info_table = sqlalchemy.Table(
     sqlalchemy.Column('original_user_yaml_content',
                       sqlalchemy.Text,
                       server_default=None),
-    sqlalchemy.Column('pool', sqlalchemy.Text, server_default=None),
+    sqlalchemy.Column('pool', sqlalchemy.Text, server_default=None, index=True),
     sqlalchemy.Column('current_cluster_name',
                       sqlalchemy.Text,
-                      server_default=None),
+                      server_default=None,
+                      index=True),
     sqlalchemy.Column('job_id_on_pool_cluster',
                       sqlalchemy.Integer,
                       server_default=None),
@@ -2173,6 +2174,19 @@ def get_num_launching_jobs() -> int:
                     job_info_table.c.pool.is_(None)))).fetchone()[0]
 
 
+def get_distinct_waiting_pools() -> Set[str]:
+    """Return the set of pools that currently have at least one WAITING job."""
+    engine = _db_manager.get_engine()
+    with orm.Session(engine) as session:
+        rows = session.execute(
+            sqlalchemy.select(job_info_table.c.pool.distinct()).where(
+                sqlalchemy.and_(
+                    job_info_table.c.schedule_state ==
+                    ManagedJobScheduleState.WAITING.value,
+                    job_info_table.c.pool.isnot(None)))).fetchall()
+        return {row[0] for row in rows if row[0] is not None}
+
+
 def get_num_alive_jobs(pool: Optional[str] = None) -> int:
     engine = _db_manager.get_engine()
     with orm.Session(engine) as session:
@@ -2327,11 +2341,17 @@ def get_pool_worker_used_resources(
 
 
 async def get_waiting_job_async(
-        pid: int, pid_started_at: float) -> Optional[Dict[str, Any]]:
+        pid: int,
+        pid_started_at: float,
+        excluded_pools: Optional[Set[str]] = None) -> Optional[Dict[str, Any]]:
     """Get the next job that should transition to LAUNCHING.
 
     Selects the highest-priority WAITING or ALIVE_WAITING job and atomically
     transitions it to LAUNCHING state to prevent race conditions.
+
+    Jobs whose pool is in `excluded_pools` (e.g. pools at worker capacity)
+    are skipped and left WAITING, so they are re-evaluated on the next
+    scheduling iteration. Jobs with no pool are unaffected.
 
     Returns the job information if a job was successfully transitioned to
     LAUNCHING, or None if no suitable job was found.
@@ -2362,25 +2382,34 @@ async def get_waiting_job_async(
         # Select the highest priority waiting job for update (locks the row).
         # Batch jobs are skipped when their pool already has an active batch
         # job; non-batch jobs (including regular pool jobs) are always eligible.
+        and_args = [
+            job_info_table.c.schedule_state.in_([
+                ManagedJobScheduleState.WAITING.value,
+            ]),
+            sqlalchemy.or_(
+                # Non-batch jobs: always eligible.
+                job_info_table.c.is_batch.isnot(True),
+                # Batch jobs: only if pool has no active batch job.
+                ~job_info_table.c.pool.in_(busy_batch_pools_subq),
+            ),
+        ]
+        if excluded_pools:
+            # Jobs in at-capacity pools stay WAITING until a worker frees.
+            # The `pool IS NULL` arm is required: `NULL IN (...)` is NULL,
+            # which would otherwise filter out every non-pool job.
+            and_args.append(
+                sqlalchemy.or_(
+                    job_info_table.c.pool.is_(None),
+                    ~job_info_table.c.pool.in_(list(excluded_pools)),
+                ))
         select_query = sqlalchemy.select(
             job_info_table.c.spot_job_id,
             job_info_table.c.schedule_state,
             job_info_table.c.pool,
-        ).where(
-            sqlalchemy.and_(
-                job_info_table.c.schedule_state.in_([
-                    ManagedJobScheduleState.WAITING.value,
-                ]),
-                sqlalchemy.or_(
-                    # Non-batch jobs: always eligible.
-                    job_info_table.c.is_batch.isnot(True),
-                    # Batch jobs: only if pool has no active batch job.
-                    ~job_info_table.c.pool.in_(busy_batch_pools_subq),
-                ),
-            )).order_by(
-                job_info_table.c.priority.desc(),
-                job_info_table.c.spot_job_id.asc(),
-            ).limit(1).with_for_update()
+        ).where(sqlalchemy.and_(*and_args)).order_by(
+            job_info_table.c.priority.desc(),
+            job_info_table.c.spot_job_id.asc(),
+        ).limit(1).with_for_update()
 
         # Execute the select with row locking
         result = await session.execute(select_query)

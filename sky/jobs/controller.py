@@ -788,6 +788,13 @@ class JobController:
                         f'Exception: {common_utils.format_exception(fetch_e)}\n'
                         f'Traceback: {traceback.format_exc()}')
                     # Fall through to recovery logic below
+                except exceptions.SSHError as ssh_e:
+                    # Transient SSH failure (e.g. connection reset).
+                    # Treat as a transient error and retry, don't trigger
+                    # recovery — the job is likely still healthy.
+                    logger.info('Transient SSH error when fetching job status: '
+                                f'{common_utils.format_exception(ssh_e)}')
+                    transient_job_check_error_reason = str(ssh_e)
 
             # When job status check fails, we need to retry to avoid false alarm
             # for job failure, as it could be a transient error for
@@ -882,10 +889,20 @@ class JobController:
             # depending on the cloud, which can also cause failure of the job.
             # Plugins can report such failures via ExternalFailureSource.
             # TODO(cooperc): do we need to add this to asyncio thread?
-            (cluster_status, handle) = await asyncio.to_thread(
-                backend_utils.refresh_cluster_status_handle,
-                cluster_name,
-                force_refresh_statuses=set(status_lib.ClusterStatus))
+            try:
+                (cluster_status, handle) = await asyncio.to_thread(
+                    backend_utils.refresh_cluster_status_handle,
+                    cluster_name,
+                    force_refresh_statuses=set(status_lib.ClusterStatus))
+            except exceptions.ClusterStatusFetchingError as e:
+                # For Slurm, this can happen when the job terminates and
+                # nodes are deallocated — get_job_nodes() finds nothing.
+                # Treat as cluster-down and enter recovery/cleanup.
+                logger.info(f'Failed to fetch cluster status: '
+                            f'{common_utils.format_exception(e)}. '
+                            'Treating as cluster down.')
+                cluster_status = None
+                handle = None
 
             external_failures: Optional[List[ExternalClusterFailure]] = None
             cluster_event_reason = None
@@ -2422,10 +2439,31 @@ class ControllerManager:
                 await asyncio.sleep(60)
                 continue
 
+            # Compute at-capacity pools so their WAITING jobs are not claimed.
+            # A claimed pool job holds a capacity slot until DONE:
+            # scheduled_launch() bypasses the ALIVE transitions for pool jobs,
+            # so they stay LAUNCHING for their whole lifetime (barring a
+            # controller-failure recovery reset to WAITING, which also frees
+            # the slot). Fail open on error.
+            def _compute_full_pools():
+                candidate_pools = (
+                    managed_job_state.get_distinct_waiting_pools())
+                return scheduler.get_pools_at_capacity(candidate_pools)
+
+            try:
+                full_pools = await asyncio.to_thread(_compute_full_pools)
+            except Exception as e:  # pylint: disable=broad-except
+                logger.warning(
+                    f'Failed to compute pool capacity, admitting without '
+                    f'the pool gate this iteration: {e}')
+                full_pools = set()
+
             # Check if there are any jobs that are waiting to launch
             try:
                 waiting_job = await managed_job_state.get_waiting_job_async(
-                    pid=self._pid, pid_started_at=self._pid_started_at)
+                    pid=self._pid,
+                    pid_started_at=self._pid_started_at,
+                    excluded_pools=full_pools)
             except Exception as e:  # pylint: disable=broad-except
                 logger.error(f'Failed to get waiting job: {e}')
                 await asyncio.sleep(5)
