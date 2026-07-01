@@ -7,12 +7,28 @@
 """Vast library wrapper for SkyPilot."""
 from pathlib import Path
 import shlex
+import time
 from typing import Any, Dict, List, Optional
 
 from sky import sky_logging
 from sky.adaptors import vast
+from sky.utils import locks
 
 logger = sky_logging.init_logger(__name__)
+
+# Bounded acquisition timeout for the search+buy lock. A hung (not
+# crashed) lock holder would otherwise wedge every other Vast launch
+# forever with no diagnostic; with a timeout, a stuck holder instead
+# surfaces a clear locks.LockTimeout. Chosen to match the default vast
+# `launch_timeout` (600s): a launch already gives up after that long, so
+# waiting longer for the lock cannot help.
+_LAUNCH_LOCK_TIMEOUT_SECONDS = 600
+
+# Cross-process lock for the search+buy critical section.  Prevents
+# concurrent pool worker processes from purchasing the same Vast offer
+# before it is removed from the search results.
+_launch_lock = locks.get_lock('vast-launch',
+                              timeout=_LAUNCH_LOCK_TIMEOUT_SECONDS)
 
 
 def list_instances() -> Dict[str, Dict[str, Any]]:
@@ -46,7 +62,8 @@ def launch(name: str,
            private_docker_registry: Optional[bool] = None,
            login: Optional[str] = None,
            create_instance_kwargs: Optional[Dict[str, Any]] = None,
-           ssh_public_key: Optional[str] = None) -> str:
+           ssh_public_key: Optional[str] = None,
+           post_launch_delay: float = 1) -> str:
     """Launches an instance with the given parameters.
 
     Converts the instance_type to the Vast GPU name, finds the specs for the
@@ -111,40 +128,37 @@ def launch(name: str,
     # `ports` is currently unused. Keep it in the signature for caller
     # compatibility and future use (port-forwarding is handled separately).
     del ports
-    cpu_ram = float(instance_type.split('-')[-1]) / 1024
-    gpu_name = instance_type.split('-')[1].replace('_', ' ')
+    cpu_ram = int(float(instance_type.split('-')[-1]) / 1024)
+    # Keep the underscore form (e.g. RTX_4090). vastai-sdk's
+    # preprocess_search_query() uses a pyparsing grammar that rejects quoted
+    # values and values containing spaces or dots; when it can't parse a
+    # token it silently drops the rest of the query, which would cause Vast
+    # to return arbitrary GPUs instead of the one we asked for.
+    gpu_name = instance_type.split('-')[1]
     num_gpus = int(instance_type.split('-')[0].replace('x', ''))
 
     query = [
         'chunked=true',
         'georegion=true',
-        f'geolocation="{region[-2:]}"',
+        f'geolocation={region[-2:]}',
         f'disk_space>={disk_size}',
         f'num_gpus={num_gpus}',
-        f'gpu_name="{gpu_name}"',
-        f'cpu_ram>="{cpu_ram}"',
+        f'gpu_name={gpu_name}',
+        f'cpu_ram>={cpu_ram}',
     ]
     if secure_only:
         query.append('datacenter=true')
         query.append('hosting_type>=1')
     query_str = ' '.join(query)
 
-    instance_list = vast.vast().search_offers(query=query_str)
-
-    if isinstance(instance_list, int) or len(instance_list) == 0:
-        raise RuntimeError('Failed to create instances, could not find an '
-                           'offer that satisfies the requirements '
-                           f'"{query_str}".')
-
-    instance_touse = instance_list[0]
-
     # Start with user-provided kwargs as the base
     launch_params: Dict[str, Any] = dict(create_instance_kwargs or {})
     # Remove None values to avoid overriding defaults
     launch_params = {k: v for k, v in launch_params.items() if v is not None}
 
-    # Required skypilot parameters
-    launch_params['id'] = instance_touse['id']
+    # Required skypilot parameters.
+    # Note: 'id' and (for preemptible) 'price' are filled in later inside
+    # the search+buy lock, since instance_touse is computed there.
     # Use user's label if provided, otherwise use skypilot name
     if 'label' not in launch_params:
         launch_params['label'] = name
@@ -175,12 +189,12 @@ def launch(name: str,
             'Private docker registry requested but no login credentials '
             'were provided.')
 
-    # Handle price/bid_price - user can override
-    # Vast.ai SDK uses 'price' since SDK v6+; normalize bid_price for compat
+    # Handle price/bid_price - user can override.
+    # Vast.ai SDK uses 'price' since SDK v6+; normalize bid_price for compat.
+    # The preemptible default from min_bid is set later inside the search+buy
+    # lock, since instance_touse is computed there.
     if 'bid_price' in launch_params:
         launch_params['price'] = launch_params.pop('bid_price')
-    if 'price' not in launch_params and preemptible:
-        launch_params['price'] = instance_touse.get('min_bid')
 
     # Handle onstart_cmd - read from file if onstart path provided
     user_onstart_cmd = launch_params.pop('onstart_cmd', None)
@@ -199,9 +213,19 @@ def launch(name: str,
     # Build onstart command - always prepend skypilot requirements
     # These commands are critical for SkyPilot operation and must always run,
     # even when using a template
+    # vastai-sdk moved the API key attribute between releases: 0.x exposes
+    # it as `.api_key` on the VastAI instance, while 1.x exposes it as
+    # `.client.api_key`. Read from whichever shape this environment has so
+    # the same code works against both the version pinned in the docker
+    # image (currently 0.2.5, held back by transitive dep conflicts in 1.x)
+    # and the version a dev's local venv may resolve.
+    vast_sdk = vast.vast()
+    vast_api_key = getattr(vast_sdk, 'api_key', None)
+    if vast_api_key is None:
+        vast_api_key = vast_sdk.client.api_key
     skypilot_onstart = [
         'touch ~/.no_auto_tmux',
-        f'echo "{vast.vast().client.api_key}" > ~/.vast_api_key',
+        f'echo "{vast_api_key}" > ~/.vast_api_key',
     ]
 
     # Inject SSH public key into authorized_keys if provided
@@ -236,7 +260,31 @@ def launch(name: str,
                 env_dict[match.group(1)] = match.group(2)
     launch_params['env'] = env_dict
 
-    new_instance_contract = vast.vast().create_instance(**launch_params)
+    # Lock the search+buy critical section so concurrent workers cannot
+    # purchase the same offer before it disappears from search results.
+    # Only search_offers + create_instance need mutual exclusion; the lock
+    # has a bounded acquisition timeout (see _LAUNCH_LOCK_TIMEOUT_SECONDS) so
+    # a stuck holder raises locks.LockTimeout instead of blocking forever.
+    with _launch_lock:
+        instance_list = vast.vast().search_offers(query=query_str)
+
+        if isinstance(instance_list, int) or len(instance_list) == 0:
+            raise RuntimeError('Failed to create instances, could not find an '
+                               'offer that satisfies the requirements '
+                               f'"{query_str}".')
+
+        instance_touse = instance_list[0]
+        launch_params['id'] = instance_touse['id']
+        if 'price' not in launch_params and preemptible:
+            launch_params['price'] = instance_touse.get('min_bid')
+
+        new_instance_contract = vast.vast().create_instance(**launch_params)
+
+    # Give the Vast API time to remove the purchased offer from search
+    # results before the next worker searches. This delay only needs to
+    # gate the *next* search, not provide mutual exclusion, so we sleep
+    # outside the lock to avoid needlessly serializing every worker's delay.
+    time.sleep(post_launch_delay)
 
     new_instance = vast.vast().show_instance(
         id=new_instance_contract['new_contract'])
