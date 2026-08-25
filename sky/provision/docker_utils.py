@@ -292,10 +292,14 @@ class DockerInitializer:
         if self._check_container_exited():
             self.initialized = True
             self._run(f'{self.docker_cmd} start {self.container_name}')
-            self._run('sudo service ssh start',
-                      run_env='docker',
-                      flock_name=f'{self.container_name}.sky.lifecycle.lock',
-                      flock_args='-s -w 1')
+            # Generate any missing SSH host keys (no-op if they exist), for
+            # images that ship without them; sshd fails to start otherwise.
+            self._run(
+                'cd /etc/ssh/ && sudo ssh-keygen -A;'
+                'sudo service ssh start',
+                run_env='docker',
+                flock_name=f'{self.container_name}.sky.lifecycle.lock',
+                flock_args='-s -w 1')
             return self._run('whoami', run_env='docker')
 
         # SkyPilot: Docker login if user specified a private docker registry.
@@ -484,6 +488,10 @@ class DockerInitializer:
             # commands run as root but SSH will connect as the default user
             # who needs write access to ~/.ssh
             f'chown -R {shlex.quote(docker_user)} ~/.ssh;'
+            # Some images ship without SSH host keys (they generate them in
+            # the entrypoint, which we bypass); create any missing keys or
+            # sshd will fail to start with 'no hostkeys available'.
+            'cd /etc/ssh/ && sudo ssh-keygen -A;'
             'sudo service ssh start;'
             'sudo sed -i "s/mesg n/tty -s \\&\\& mesg n/" ~/.profile;'
             f'{SETUP_ENV_VARS_CMD}',
